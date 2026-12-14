@@ -41,12 +41,22 @@ func (p *inboundMessagePolicy) observe(msg *Message, event string, decision Inbo
 }
 
 type inboundMessagePolicy struct {
-	wg      sync.WaitGroup
 	decide  func(*Message) InboundMessageDecision
 	limits  InboundMessagePolicyLimits
 	mu      sync.Mutex
+	active  int
+	drained chan struct{} // Created only after cancellation closes admission.
 	pending int
 	bytes   int
+}
+
+func (policy *inboundMessagePolicy) finishCallback() {
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	policy.active--
+	if policy.active == 0 && policy.drained != nil {
+		close(policy.drained)
+	}
 }
 
 func WithInboundMessagePolicy(decide func(*Message) InboundMessageDecision, limits InboundMessagePolicyLimits) Option {
@@ -68,9 +78,9 @@ func (v *validation) applyInboundPolicy(msg *Message, resume func()) bool {
 		policy.mu.Unlock()
 		return true
 	}
-	policy.wg.Add(1)
+	policy.active++
 	policy.mu.Unlock()
-	defer policy.wg.Done()
+	defer policy.finishCallback()
 	decision := policy.decide(msg)
 	if decision.Drop {
 		v.tracer.RejectMessage(msg, RejectValidationIgnored)
@@ -91,13 +101,13 @@ func (v *validation) applyInboundPolicy(msg *Message, resume func()) bool {
 		v.tracer.RejectMessage(msg, RejectValidationThrottled)
 		return true
 	}
-	policy.wg.Add(1)
+	policy.active++
 	policy.pending++
 	policy.bytes += size
 	policy.mu.Unlock()
 	policy.observe(msg, "queued", decision)
 	go func() {
-		defer policy.wg.Done()
+		defer policy.finishCallback()
 		timer := time.NewTimer(decision.Delay)
 		defer timer.Stop()
 		event := "canceled"
@@ -131,23 +141,23 @@ func (p *PubSub) WaitInboundMessagePolicy(ctx context.Context) error {
 	if p.ctx.Err() == nil {
 		return errors.New("cancel PubSub before draining inbound policy")
 	}
-	if p.processLoopDone != nil {
-		select {
-		case <-p.processLoopDone:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if err := waitForTraceCompletion(ctx, p.processLoopDone); err != nil {
+		return err
 	}
-	p.inboundPolicy.mu.Lock()
-	p.inboundPolicy.mu.Unlock()
-	done := make(chan struct{})
-	go func() { p.inboundPolicy.wg.Wait(); close(done) }()
-	select {
-	case <-done:
+	// Admission checks cancellation under this same lock. Once idle, the
+	// policy stays idle. No waiter goroutine needs to run to prove that.
+	policy := p.inboundPolicy
+	policy.mu.Lock()
+	if policy.active == 0 {
+		policy.mu.Unlock()
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	if policy.drained == nil {
+		policy.drained = make(chan struct{})
+	}
+	done := policy.drained
+	policy.mu.Unlock()
+	return waitForTraceCompletion(ctx, done)
 }
 
 func (p *PubSub) inboundPolicyEnabled() bool {

@@ -282,10 +282,18 @@ func TestDetailedRPCMetadataLinksControlIDsDataAndSubscriptions(t *testing.T) {
 	if messages[0]["pubsubMessageId"] != "00ff2a" || data.Fields["rpcSubscriptionCount"] != 1 {
 		t.Fatal("data/subscription metadata lost")
 	}
+	for _, control := range []model.TraceEvent{ihave, iwant} {
+		for _, key := range []string{"messages", "subscriptions", "omittedSubscriptions", "subscriptionsComplete"} {
+			if _, found := control.Fields[key]; found {
+				t.Fatalf("%s inherited %s from rpc_metadata", control.Type, key)
+			}
+		}
+	}
 	if meta.Messages[0].MessageID[1] != 255 {
 		t.Fatal("logging mutated upstream metadata")
 	}
 }
+
 func TestDetailedRPCMetadataBoundsIDsWithoutChangingCounters(t *testing.T) {
 	topic := "topic"
 	ids := make([][]byte, rpcDetailIDLimit+3)

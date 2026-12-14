@@ -49,7 +49,7 @@ type Server struct {
 	scoreObservedAt   time.Time
 	scoreSample       *model.PeerScoreSample
 	peerScores        map[string]float64
-	scorePeerIDs      map[peer.ID]string
+	scorePeerIDs      peerIDStrings
 	bandwidth         *bandwidthReporter
 	telemetry         *telemetry
 	logger            *slog.Logger
@@ -83,6 +83,34 @@ type bootstrapNode struct {
 }
 
 func Run(ctx context.Context, configPath string, logger *slog.Logger) error {
+	err := runConfiguredPeer(ctx, configPath, logger)
+	// A requested stop can interrupt startup before the API is listening.
+	// Keep any other failure joined by the shutdown and telemetry drains.
+	if ctx.Err() == context.Canceled && onlyPeerCancellation(err) {
+		return nil
+	}
+	return err
+}
+
+func onlyPeerCancellation(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == context.Canceled {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			causes := joined.Unwrap()
+			for _, cause := range causes {
+				if !onlyPeerCancellation(cause) {
+					return false
+				}
+			}
+			return len(causes) > 0
+		}
+	}
+	return false
+}
+
+func runConfiguredPeer(ctx context.Context, configPath string, logger *slog.Logger) error {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("read peer config: %w", err)
@@ -353,7 +381,15 @@ func (s *Server) drainPubSubCallbacks(ctx context.Context) error {
 	case <-s.consumersDone:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		// Routing and consumers share the shutdown deadline. If both
+		// channels are ready, select can pick the deadline even though
+		// there is no consumer work left to wait for.
+		select {
+		case <-s.consumersDone:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }
 
@@ -690,6 +726,9 @@ func (s *Server) statusLoop(ctx context.Context) {
 }
 
 func (s *Server) reportStatus(ctx context.Context, state, message string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	node := s.config.Node
 	s.addNetworkStatus(&node)
 	s.addProfileStatus(&node)
@@ -703,28 +742,30 @@ func (s *Server) reportStatus(ctx context.Context, state, message string) error 
 	for _, address := range s.host.Addrs() {
 		node.Addresses = append(node.Addresses, address.String())
 	}
-	node.ConnectedPeers = nil
-	for _, connection := range s.host.Network().Conns() {
-		node.ConnectedPeers = append(node.ConnectedPeers, connection.RemotePeer().String())
-	}
-	sort.Strings(node.ConnectedPeers)
-	node.ConnectedPeers = unique(node.ConnectedPeers)
-	node.TopicPeers = make(map[string]int)
+	node.TopicPeers = make(map[string]int, len(s.topics))
 	if s.pubsub != nil {
 		for topic := range s.topics {
-			node.TopicPeers[topic] = len(s.pubsub.ListPeers(topic))
+			count, err := s.pubsub.TopicPeerCount(ctx, topic)
+			if err != nil {
+				return err
+			}
+			node.TopicPeers[topic] = count
 		}
 	}
 	s.scoreMu.RLock()
-	if len(s.peerScores) > 0 {
-		node.PeerScores = make(map[string]float64, len(s.peerScores))
-		for peerID, score := range s.peerScores {
-			node.PeerScores[peerID] = score
-		}
-	}
-	node.ScoreSample = s.scoreSample.Clone()
+	// Inspections replace these immutable snapshots. An empty inspection
+	// must also replace any scores carried by the startup configuration.
+	node.PeerScores, node.ScoreSample = s.peerScores, s.scoreSample
+	known := s.scorePeerIDs
 	s.scoreMu.RUnlock()
-	node.RoutingPeers, node.MeshPeers, node.OverlayObservedAt = s.overlaySnapshot()
+	connections := s.host.Network().Conns()
+	node.ConnectedPeers = make([]string, 0, len(connections))
+	for _, connection := range connections {
+		node.ConnectedPeers = append(node.ConnectedPeers, known.lookup(connection.RemotePeer()))
+	}
+	sort.Strings(node.ConnectedPeers)
+	node.ConnectedPeers = unique(node.ConnectedPeers)
+	node.RoutingPeers, node.MeshPeers, node.OverlayObservedAt = s.overlaySnapshot(known)
 	if err := s.observeMeshFreezeStatus(ctx, &node); err != nil {
 		return err
 	}

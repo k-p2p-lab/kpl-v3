@@ -34,8 +34,14 @@ func (s *Server) waitPublishReady(ctx context.Context, topic string) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("topic %s readiness: %w", topic, err)
 		}
-		if s.pubsub != nil && len(s.pubsub.ListPeers(topic)) >= *config.ReadinessMinPeers {
-			return nil
+		if s.pubsub != nil {
+			count, err := s.pubsub.TopicPeerCount(ctx, topic)
+			if err != nil {
+				return fmt.Errorf("topic %s readiness: %w", topic, err)
+			}
+			if count >= *config.ReadinessMinPeers {
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():

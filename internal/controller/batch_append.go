@@ -379,7 +379,5 @@ func (s *Server) AppendScenarioBatch(parent context.Context, id string, addition
 		s.cancels[runID] = cancel
 	}
 	s.state.notify()
-	s.enqueueExperimentsLocked(ctx, batch, pending, spec)
-	first, _ := s.state.experimentWithTiming(pending[0].ID)
-	return first, nil
+	return s.enqueueExperimentsLocked(ctx, batch, pending, spec), nil
 }

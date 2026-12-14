@@ -228,7 +228,7 @@ func (s *Server) applyRunWorkerNode(proc *process, epoch string, node model.Node
 	if s.processes[node.ID] != proc || proc.workerEpoch != epoch || proc.exited || proc.node.State == model.NodeStopping {
 		return
 	}
-	for _, key := range []string{"createRequestHash", "createAdmission", "containerId", "containerCreatedAt", "containerStartedAt", "cleanupComplete", "stoppedAt", "stopRequestedAt"} {
+	for _, key := range []string{"createRequestHash", "createAdmission", "containerId", "containerCreatedAt", "containerStartedAt", "cleanupComplete", "stoppedAt", "stopRequestedAt", peerShutdownUnconfirmed} {
 		if value, ok := proc.node.Metadata[key]; ok {
 			if node.Metadata == nil {
 				node.Metadata = make(map[string]string)

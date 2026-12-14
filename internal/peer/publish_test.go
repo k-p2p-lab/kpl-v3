@@ -93,6 +93,79 @@ func TestDefaultEnvelopeRetainsCorrelationAndLatency(t *testing.T) {
 	}
 }
 
+func TestLargeEnvelopeObserverMetadata(t *testing.T) {
+	server, _ := publicationTestServer(t)
+	now := time.Now().UTC()
+	for _, size := range []int{4095, 4096, 4097, 200000} {
+		message, err := server.preparePublication(model.PublishRequest{PayloadSize: size}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := bytes.Clone(message.wire)
+		header, n := envelopeMetadataJSON(message.wire)
+		if n != size || len(header) >= 4096 {
+			t.Fatalf("size=%d, metadata bytes=%d payload bytes=%d", size, len(header), n)
+		}
+		m := publicationTestMessage(message.wire, "wire", corepeer.ID("remote"))
+		delivered, ok := server.deliveryEvent(m, "topic-a", now.Add(5*time.Millisecond))
+		if !ok || delivered.MessageID != message.id || delivered.Fields["payloadBytes"] != size ||
+			delivered.Fields["wireBytes"] != len(original) || delivered.LatencyMS != 5 {
+			t.Fatalf("delivery metadata at %d bytes: %+v", size, delivered)
+		}
+		duplicate, ok := server.duplicateEvent(m, now)
+		if !ok || duplicate.MessageID != message.id || duplicate.Fields["payloadEncoding"] != "envelope" {
+			t.Fatalf("duplicate metadata at %d bytes: %+v", size, duplicate)
+		}
+		if hopwavePayloadSize(message.wire) != size || !bytes.Equal(message.wire, original) {
+			t.Fatalf("payload size or wire data changed at %d bytes", size)
+		}
+	}
+}
+
+func FuzzEnvelopeMetadata(f *testing.F) {
+	const start = `{"id":"i","runId":"r","publisher":"p","sentAt":1,"payload":"`
+	for _, tail := range []string{
+		`abcd"}`, `ab=="}`, `abc="}`, `x==="}`, `ab=c"}`, `===="}`, `abcd"} `,
+		`abcd","id":"last"}`, `abcd","payload":"YQ=="}`, `ab\u0063d"}`, "ab\r\ncd\"}", `abcd`,
+	} {
+		f.Add(start, tail)
+	}
+	f.Add(`{"payload":null,"publisher":"p","id":"i","runId":"r","sentAt":1,"payload":"`, `abcd"}`)
+	f.Add(`{"publisher":"p","id":"i","runId":"r","sentAt":1,"nested":{"x":1,"payload":"`, `abcd"}}`)
+	f.Add("", "")
+	f.Fuzz(func(t *testing.T, prefix, suffix string) {
+		// Keep the fast path reachable while mutations vary both field and data boundaries.
+		data := []byte(prefix + strings.Repeat("AB+/", 1024) + suffix)
+		var want envelope
+		valid := json.Unmarshal(data, &want) == nil && want.ID != "" && want.RunID != "" && want.Publisher != "" && want.SentAt > 0
+		got, size, ok := decodeEnvelopeMetadata(data)
+		if ok != valid {
+			t.Fatalf("metadata accepted=%t, full decode accepted=%t", ok, valid)
+		}
+		if valid {
+			if size != len(want.Payload) {
+				t.Fatalf("payload length=%d want=%d", size, len(want.Payload))
+			}
+			want.Payload, got.Payload = nil, nil
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("unexpected metadata: %+v want %+v", got, want)
+			}
+		}
+		// Duplicate tracing intentionally reads only correlation fields.
+		type correlation struct {
+			ID, RunID, Publisher string
+			SentAt               int64
+		}
+		var full, compact correlation
+		raw, _ := envelopeMetadataJSON(data)
+		fullOK := json.Unmarshal(data, &full) == nil
+		compactOK := json.Unmarshal(raw, &compact) == nil
+		if fullOK != compactOK || (fullOK && full != compact) {
+			t.Fatalf("duplicate correlation=%+v (%t), want %+v (%t)", compact, compactOK, full, fullOK)
+		}
+	})
+}
+
 func TestEnvelopeCarriesControllerClockUncertainty(t *testing.T) {
 	server, _ := publicationTestServer(t)
 	server.telemetry.acceptClockEstimate(controllerClockEstimate{uncertainty: 2 * time.Millisecond}, time.Now())

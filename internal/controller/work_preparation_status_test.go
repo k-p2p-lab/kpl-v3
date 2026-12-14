@@ -21,11 +21,12 @@ func preparationTestExperiment(s *Server, ctx context.Context, cancel context.Ca
 	return slot
 }
 
-func TestQueuedExperimentExplainsAnalysisWorkerCleanupWait(t *testing.T) {
-	s := New(ServerConfig{DataDir: t.TempDir(), AnalysisAgentToken: remoteTestToken}, nil)
+func blockAnalysisWorkerCleanup(t *testing.T) (*Server, <-chan struct{}) {
+	t.Helper()
+	s := New(ServerConfig{DataDir: t.TempDir(), AnalysisAgentToken: remoteTestToken, RunWorkers: true}, nil)
 	worker := newRemoteAnalysisWorker(remoteTestToken, s.logger, nil)
 	worker.slot <- struct{}{}
-	defer func() { <-worker.slot }()
+	t.Cleanup(func() { <-worker.slot })
 	probed := make(chan struct{}, 1)
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		worker.ServeHTTP(w, r)
@@ -34,12 +35,39 @@ func TestQueuedExperimentExplainsAnalysisWorkerCleanupWait(t *testing.T) {
 		default:
 		}
 	}))
-	defer endpoint.Close()
+	t.Cleanup(endpoint.Close)
 	agent := analysisPoolAgent("preparation-agent", "preparation-host", endpoint.URL)
 	registerAnalysisPoolAgent(t, s, agent)
 	if err := s.trackAnalysisWorker(t.Context(), endpoint.URL, agent); err != nil {
 		t.Fatal(err)
 	}
+	return s, probed
+}
+
+func TestTimingAdmissionBeforeWorkerPreparation(t *testing.T) {
+	s, probed := blockAnalysisWorkerCleanup(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() { cancel(); s.runs.Wait() }()
+	admitted, err := s.StartScenarioRepeated(ctx, []byte(queueLongScenario), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-probed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup verification did not start")
+	}
+	if admitted.State != "queued" || admitted.PhaseName != "" || admitted.Timing == nil || admitted.Timing.RemainingSeconds < 3500 {
+		t.Fatalf("admission included later preparation: %+v", admitted)
+	}
+	live, ok := s.state.experimentWithTiming(admitted.ID)
+	if !ok || live.PhaseName != "Waiting for analysis worker cleanup" || live.Timing != nil || !live.StartedAt.IsZero() {
+		t.Fatalf("live estimate ignored the cleanup barrier: %+v", live)
+	}
+}
+
+func TestQueuedExperimentExplainsAnalysisWorkerCleanupWait(t *testing.T) {
+	s, probed := blockAnalysisWorkerCleanup(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	slot := preparationTestExperiment(s, ctx, cancel)

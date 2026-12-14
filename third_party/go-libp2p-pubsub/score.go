@@ -304,12 +304,17 @@ func (ps *peerScore) Score(p peer.ID) float64 {
 }
 
 func (ps *peerScore) score(p peer.ID) float64 {
+	total, _, _ := ps.scoreWithFactors(p)
+	return total
+}
+
+// An application score can change between calls. Report the same P5 and
+// P6 values that contributed to this inspection's total.
+func (ps *peerScore) scoreWithFactors(p peer.ID) (score, p5, p6 float64) {
 	pstats, ok := ps.peerStats[p]
 	if !ok {
-		return 0
+		return 0, 0, 0
 	}
-
-	var score float64
 
 	// topic scores
 	for topic, tstats := range pstats.topics {
@@ -365,11 +370,11 @@ func (ps *peerScore) score(p peer.ID) float64 {
 	}
 
 	// P5: application-specific score
-	p5 := ps.params.AppSpecificScore(p)
+	p5 = ps.params.AppSpecificScore(p)
 	score += p5 * ps.params.AppSpecificWeight
 
 	// P6: IP collocation factor
-	p6 := ps.ipColocationFactor(p)
+	p6 = ps.ipColocationFactor(p)
 	score += p6 * ps.params.IPColocationFactorWeight
 
 	// P7: behavioural pattern penalty
@@ -379,7 +384,7 @@ func (ps *peerScore) score(p peer.ID) float64 {
 		score += p7 * ps.params.BehaviourPenaltyWeight
 	}
 
-	return score
+	return score, p5, p6
 }
 
 func (ps *peerScore) ipColocationFactor(p peer.ID) float64 {
@@ -519,7 +524,7 @@ func (ps *peerScore) inspectScoresExtended() {
 	scores := make(map[peer.ID]*PeerScoreSnapshot, len(ps.peerStats))
 	for p, pstats := range ps.peerStats {
 		pss := new(PeerScoreSnapshot)
-		pss.Score = ps.score(p)
+		pss.Score, pss.AppSpecificScore, pss.IPColocationFactor = ps.scoreWithFactors(p)
 		if len(pstats.topics) > 0 {
 			pss.Topics = make(map[string]*TopicScoreSnapshot, len(pstats.topics))
 			for t, ts := range pstats.topics {
@@ -537,8 +542,6 @@ func (ps *peerScore) inspectScoresExtended() {
 				pss.Topics[t] = tss
 			}
 		}
-		pss.AppSpecificScore = ps.params.AppSpecificScore(p)
-		pss.IPColocationFactor = ps.ipColocationFactor(p)
 		pss.BehaviourPenalty = pstats.behaviourPenalty
 		scores[p] = pss
 	}

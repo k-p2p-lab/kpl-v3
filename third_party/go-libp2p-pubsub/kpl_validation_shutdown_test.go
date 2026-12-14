@@ -87,6 +87,53 @@ func TestKPLLifecycleWaitsForValidationTraces(t *testing.T) {
 	}
 }
 
+func TestKPLInboundDrainCompletedBeforeFirstWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+	p := &PubSub{ctx: ctx, inboundPolicy: &inboundMessagePolicy{}, processLoopDone: make(chan struct{})}
+	if err := p.WaitInboundMessagePolicy(expired); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unfinished routing: %v", err)
+	}
+	close(p.processLoopDone)
+	for range 32 {
+		if err := p.WaitInboundMessagePolicy(expired); err != nil {
+			t.Fatalf("no work left but drain returned %v", err)
+		}
+	}
+}
+
+func TestKPLInboundDrainRepeatedWaitsShareCompletion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	policy := &inboundMessagePolicy{active: 2}
+	p := &PubSub{ctx: ctx, inboundPolicy: policy}
+	if err := p.WaitInboundMessagePolicy(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled wait for two callbacks: %v", err)
+	}
+	done := policy.drained
+	policy.finishCallback()
+	if err := p.WaitInboundMessagePolicy(ctx); !errors.Is(err, context.Canceled) || done == nil || policy.drained != done {
+		t.Fatalf("lost pending completion while one callback remained: %v", err)
+	}
+	wait, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	results := make(chan error, 16)
+	for range cap(results) {
+		go func() { results <- p.WaitInboundMessagePolicy(wait) }()
+	}
+	policy.finishCallback()
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Fatalf("wait for final callback: %v", err)
+		}
+	}
+	if err := p.WaitInboundMessagePolicy(ctx); err != nil {
+		t.Fatalf("completed wait with canceled context: %v", err)
+	}
+}
+
 func TestKPLInboundDrainWaitsForRoutingCallbacks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

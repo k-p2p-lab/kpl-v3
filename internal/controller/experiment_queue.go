@@ -16,15 +16,19 @@ import (
 // repetitions and finalization. A canceled waiter removes only its own slot.
 // Existing batch manifests/receipts retain accepted work across browser loss;
 // after Controller restart unfinished records follow manual recovery as before.
-func (s *Server) enqueueExperimentsLocked(ctx context.Context, batch *repeatBatch, runs []model.Experiment, spec scenario.Scenario) {
+func (s *Server) enqueueExperimentsLocked(ctx context.Context, batch *repeatBatch, runs []model.Experiment, spec scenario.Scenario) model.Experiment {
 	for _, run := range runs {
 		batch.queuedIDs = append(batch.queuedIDs, run.ID)
 	}
 	batch.slot = s.enqueueWorkLocked(ctx, model.WorkQueueItem{Kind: "experiment", Name: runs[0].Name, RunID: runs[0].ID, BatchID: runs[0].BatchID}, batch.cancel)
 	batch.slot.batch = batch
 	s.updateQueuePositionsLocked()
+	// Snapshot the complete FIFO before this worker can publish a preparation
+	// phase. Live views suppress estimates while preparation is unresolved.
+	first, _ := s.state.experimentWithTiming(runs[0].ID)
 	s.runs.Add(1)
 	go s.runRepeatedScenarios(ctx, batch, runs, spec)
+	return first
 }
 
 // Called after the scheduler retires its cancellation handles and timing state.

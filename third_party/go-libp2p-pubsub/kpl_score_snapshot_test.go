@@ -96,3 +96,35 @@ func TestKPLTimedInspectionPreservesInternalPenaltyState(t *testing.T) {
 		t.Fatal("empty snapshot lost order")
 	}
 }
+
+func TestKPLScoreInspectionUsesTheFactorsInTheTotal(t *testing.T) {
+	for _, kind := range []string{"extended", "timed"} {
+		t.Run(kind, func(t *testing.T) {
+			const id peer.ID = "one"
+			calls := 0
+			scorer := newPeerScore(&PeerScoreParams{
+				AppSpecificScore: func(peer.ID) float64 {
+					calls++
+					return float64(calls)
+				},
+				AppSpecificWeight: 3, IPColocationFactorThreshold: 1, IPColocationFactorWeight: -2,
+			})
+			scorer.peerStats[id] = &peerStats{ips: []string{"192.0.2.1"}}
+			scorer.peerIPs["192.0.2.1"] = map[peer.ID]struct{}{id: {}, "two": {}, "three": {}}
+			result := make(chan *PeerScoreSnapshot, 1)
+			if kind == "extended" {
+				scorer.inspectEx = func(scores map[peer.ID]*PeerScoreSnapshot) { result <- scores[id] }
+			} else {
+				scorer.inspectTimed = func(_ time.Time, scores map[peer.ID]*PeerScoreSnapshot) { result <- scores[id] }
+			}
+			for i := 1; i <= 2; i++ {
+				scorer.inspectScores()
+				snapshot := <-result
+				if calls != i || snapshot.AppSpecificScore != float64(i) || snapshot.IPColocationFactor != 4 ||
+					snapshot.Score != 3*snapshot.AppSpecificScore-2*snapshot.IPColocationFactor {
+					t.Fatalf("inspection %d used %d application samples: %+v", i, calls, snapshot)
+				}
+			}
+		})
+	}
+}

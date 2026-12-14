@@ -53,15 +53,64 @@ type publication struct {
 	clock    controllerClockReading
 }
 
-func decodeEnvelope(data []byte) (envelope, bool) {
+var envelopeBase64 = func() (valid [256]bool) {
+	for _, c := range []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") {
+		valid[c] = true
+	}
+	return
+}()
+
+// The publisher puts a padded base64 string last. For large messages, keep
+// the JSON shape but replace just that string's contents in a private copy.
+// This avoids decoding the entire payload under the receipt clock lock.
+// Whitespace, escapes and other encodings go through the ordinary decoder.
+func envelopeMetadataJSON(data []byte) ([]byte, int) {
+	const field = `,"payload":"`
+	const headerLimit = 4 << 10
+	if len(data) < headerLimit || data[0] != '{' || !bytes.HasSuffix(data, []byte(`"}`)) {
+		return data, 0
+	}
+	i := bytes.Index(data[:headerLimit], []byte(field))
+	if i < 0 {
+		return data, 0
+	}
+	start, end := i+len(field), len(data)-2
+	if start >= end || (end-start)%4 != 0 {
+		return data, 0
+	}
+	encoded := data[start:end]
+	size := len(encoded) / 4 * 3
+	for range 2 {
+		if encoded[len(encoded)-1] != '=' {
+			break
+		}
+		encoded = encoded[:len(encoded)-1]
+		size--
+	}
+	for _, c := range encoded {
+		if !envelopeBase64[c] {
+			return data, 0
+		}
+	}
+	header := make([]byte, start+2)
+	copy(header, data[:start])
+	copy(header[start:], data[end:])
+	return header, size
+}
+
+func decodeEnvelopeMetadata(data []byte) (envelope, int, bool) {
 	// Raw publications can be large and normally require no JSON decoding.
 	trimmed := bytes.TrimLeft(data, " \t\r\n")
 	var value envelope
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return value, false
+		return value, 0, false
 	}
-	ok := json.Unmarshal(trimmed, &value) == nil && value.ID != "" && value.RunID != "" && value.Publisher != "" && value.SentAt > 0
-	return value, ok
+	header, size := envelopeMetadataJSON(trimmed)
+	ok := json.Unmarshal(header, &value) == nil && value.ID != "" && value.RunID != "" && value.Publisher != "" && value.SentAt > 0
+	if size == 0 {
+		size = len(value.Payload)
+	}
+	return value, size, ok
 }
 
 func (s *Server) publishTopics(requested string) ([]string, error) {
@@ -218,13 +267,13 @@ func (s *Server) deliveryEventWithClock(message *pubsub.Message, topic string, r
 	data := message.Data
 	wireID, local := s.messageIdentity(message)
 	event := model.TraceEvent{PeerID: s.host.ID().String(), Type: "deliver", Topic: topic, RemotePeerID: message.ReceivedFrom.String(), Timestamp: reading.timestamp}
-	if payload, ok := decodeEnvelope(data); ok {
+	if payload, size, ok := decodeEnvelopeMetadata(data); ok {
 		if payload.RunID != s.config.Node.RunID {
 			return model.TraceEvent{}, false
 		}
 		event.MessageID = payload.ID
 		event.LatencyMS = float64(reading.timestamp.UnixNano()-payload.SentAt) / float64(time.Millisecond)
-		event.Fields = map[string]any{"publisher": payload.Publisher, "payloadBytes": len(payload.Payload), "wireBytes": len(data), "payloadEncoding": "envelope", "latencyAvailable": true, "localDelivery": local || payload.Publisher == s.config.Node.ID, "pubsubMessageId": wireID}
+		event.Fields = map[string]any{"publisher": payload.Publisher, "payloadBytes": size, "wireBytes": len(data), "payloadEncoding": "envelope", "latencyAvailable": true, "localDelivery": local || payload.Publisher == s.config.Node.ID, "pubsubMessageId": wireID}
 		addHopwaveFields(event.Fields, message.Message)
 		if reading.synchronized && payload.ClockBasis == controllerClockBasis &&
 			payload.ClockUncertaintyNS >= 0 && payload.ClockUncertaintyNS <= int64(5*time.Second) {
@@ -266,7 +315,8 @@ func (s *Server) duplicateEvent(message *pubsub.Message, now time.Time) (model.T
 		Publisher string `json:"publisher"`
 		SentAt    int64  `json:"sentAt"`
 	}
-	if json.Unmarshal(message.Data, &header) == nil && header.ID != "" && header.RunID != "" && header.Publisher != "" && header.SentAt > 0 {
+	metadata, _ := envelopeMetadataJSON(message.Data)
+	if json.Unmarshal(metadata, &header) == nil && header.ID != "" && header.RunID != "" && header.Publisher != "" && header.SentAt > 0 {
 		if header.RunID != s.config.Node.RunID {
 			return model.TraceEvent{}, false
 		}

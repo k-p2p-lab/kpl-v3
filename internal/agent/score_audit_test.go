@@ -85,3 +85,52 @@ func TestScoreStatusLegacyOrderingAndSequenceUpgrade(t *testing.T) {
 		}
 	}
 }
+
+func TestScoreStatusKeepsTotalsWithTheirInspection(t *testing.T) {
+	server := topologyStatusServer()
+	at := time.Unix(1200, 0).UTC()
+	send := func(sample *model.PeerScoreSample, totals map[string]float64) model.Node {
+		t.Helper()
+		at = at.Add(time.Second)
+		report := topologyStatusAt(at)
+		report.ScoreSample, report.PeerScores = sample, totals
+		if err := server.updateNode(report); err != nil {
+			t.Fatal(err)
+		}
+		got := server.nodes()[0]
+		if !got.OverlayObservedAt.Equal(at) {
+			t.Fatal("a stale inspection blocked a new overlay")
+		}
+		return got
+	}
+	for _, totals := range []map[string]float64{{"legacy": 1}, nil} {
+		if got := send(nil, totals); !reflect.DeepEqual(got.PeerScores, totals) {
+			t.Fatalf("legacy totals = %v, want %v", got.PeerScores, totals)
+		}
+	}
+	totals := map[string]float64{"first": 0}
+	send(auditScoreSample(at, 1, 1), totals)
+	totals["first"] = 99
+	if got := server.nodes()[0].PeerScores; len(got) != 1 || got["first"] != 0 {
+		t.Fatalf("aliased totals: %v", got)
+	}
+	current := send(auditScoreSample(at, 2, 0), nil)
+	if len(current.PeerScores) != 0 || current.ScoreSample.Sequence != 2 {
+		t.Fatal("new empty inspection retained old totals")
+	}
+	invalid := auditScoreSample(at, 3, 1)
+	delete(invalid.Components, "total")
+	for _, sample := range []*model.PeerScoreSample{
+		auditScoreSample(at, 1, 1), auditScoreSample(at, 2, 1),
+		auditScoreSample(at, 0, 1), invalid, nil,
+	} {
+		got := send(sample, map[string]float64{"obsolete": 0})
+		if !reflect.DeepEqual(got.ScoreSample, current.ScoreSample) || len(got.PeerScores) != 0 {
+			t.Errorf("rejected inspection restored stale totals: %v", got.PeerScores)
+		}
+	}
+	got := send(auditScoreSample(at, 3, 1), map[string]float64{"next": 0})
+	if _, ok := got.PeerScores["next"]; !ok || got.ScoreSample.Sequence != 3 {
+		t.Fatal("fresh inspection did not replace both fields")
+	}
+}

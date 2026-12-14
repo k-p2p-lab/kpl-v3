@@ -804,6 +804,18 @@ func (s *Server) writePeerConfig(config model.PeerProcessConfig) (string, error)
 	return path, nil
 }
 
+const peerShutdownUnconfirmed = "peerShutdownUnconfirmed"
+
+// The Agent can confirm removal without seeing the Peer exit cleanly.
+// Preserve that distinction in the journal, including after intent replay.
+func peerTerminationEvent(id, agentID string, node model.Node, at time.Time) model.TraceEvent {
+	event := model.TraceEvent{EventID: id, RunID: node.RunID, NodeID: node.ID, AgentID: agentID, Type: "measurement_terminated", Timestamp: at}
+	if node.Metadata[peerShutdownUnconfirmed] == "true" {
+		event.Fields = map[string]any{peerShutdownUnconfirmed: true}
+	}
+	return event
+}
+
 func (s *Server) finishProcess(nodeID string, proc *process, runErr, cleanupErr error) {
 	if s.config.RunWorkerFactory != nil {
 		defer s.syncRunWorkerNode(proc)
@@ -833,7 +845,8 @@ func (s *Server) finishProcess(nodeID string, proc *process, runErr, cleanupErr 
 			}
 			observedAt = current.terminationObservedAt
 			// This bounds the exit time, not the end of a subscription session.
-			termination = &model.TraceEvent{EventID: cryptorand.Text(), RunID: current.node.RunID, NodeID: nodeID, AgentID: s.config.ID, Type: "measurement_terminated", Timestamp: observedAt}
+			event := peerTerminationEvent(cryptorand.Text(), s.config.ID, current.node, observedAt)
+			termination = &event
 		}
 	}
 	s.mu.Unlock()
@@ -997,9 +1010,14 @@ func (s *Server) updateNodeLocal(update model.Node) error {
 	proc.node.Addresses = slices.Clone(update.Addresses)
 	proc.node.ConnectedPeers = slices.Clone(update.ConnectedPeers)
 	proc.node.TopicPeers = maps.Clone(update.TopicPeers)
-	proc.node.PeerScores = maps.Clone(update.PeerScores)
+	// A fresh status can still carry an older inspection. Replace its
+	// totals and summary together, including an authoritative empty result.
 	if update.ScoreSample.Valid() && update.ScoreSample.NewerThan(proc.node.ScoreSample) {
+		proc.node.PeerScores = maps.Clone(update.PeerScores)
 		proc.node.ScoreSample = update.ScoreSample.Clone()
+	} else if update.ScoreSample == nil && proc.node.ScoreSample == nil {
+		// Older Peers report totals only.
+		proc.node.PeerScores = maps.Clone(update.PeerScores)
 	}
 	// Observation time makes an empty routing/mesh snapshot authoritative.
 	// Missing legacy fields cannot erase an already observed overlay, and a
@@ -1076,7 +1094,7 @@ func heartbeatNodeStatus(proc *process) model.Node {
 	node.OverlayObservedAt = time.Time{}
 	node.Metadata = make(map[string]string)
 	// Preserve lifecycle evidence and topic labels used by Controller metrics.
-	for _, key := range []string{"createRequestHash", "createAdmission", "cleanupComplete", "runtime", "containerId", "containerCreatedAt", "containerStartedAt", "lifetimeBasis", "stoppedAt", "stopRequestedAt", "topics", "topicsJSON", "pubsubEnabled", "topicMode", "meshFreezeEnabled", "meshFrozen", "attackOptions", "attackStats", "attackRevision", "attackStatsObservedAt", "attackRegistryObservedAt", "pubsubAuthorId", "pubsubAuthorMode"} {
+	for _, key := range []string{"createRequestHash", "createAdmission", "cleanupComplete", "runtime", "containerId", "containerCreatedAt", "containerStartedAt", "lifetimeBasis", "stoppedAt", "stopRequestedAt", peerShutdownUnconfirmed, "topics", "topicsJSON", "pubsubEnabled", "topicMode", "meshFreezeEnabled", "meshFrozen", "attackOptions", "attackStats", "attackRevision", "attackStatsObservedAt", "attackRegistryObservedAt", "pubsubAuthorId", "pubsubAuthorMode"} {
 		if value, exists := proc.node.Metadata[key]; exists {
 			node.Metadata[key] = value
 		}

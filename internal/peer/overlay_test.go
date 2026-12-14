@@ -42,7 +42,7 @@ func TestMeshSnapshotFollowsRouterCallbacksDespiteTelemetryLoss(t *testing.T) {
 		t.Fatal("test did not saturate the event queue")
 	}
 	before := time.Now().UTC()
-	mesh, observed := s.mesh.snapshot()
+	mesh, observed := s.mesh.snapshot(nil)
 	expected := []string{first.String(), second.String()}
 	sort.Strings(expected)
 	if observed.Before(before) || !reflect.DeepEqual(mesh["a"], expected) || !reflect.DeepEqual(mesh["b"], []string{first.String()}) {
@@ -50,25 +50,25 @@ func TestMeshSnapshotFollowsRouterCallbacksDespiteTelemetryLoss(t *testing.T) {
 	}
 	mesh["a"][0] = "mutated-copy"
 	delete(mesh, "b")
-	if copy, _ := s.mesh.snapshot(); !reflect.DeepEqual(copy["a"], expected) || len(copy["b"]) != 1 {
+	if copy, _ := s.mesh.snapshot(nil); !reflect.DeepEqual(copy["a"], expected) || len(copy["b"]) != 1 {
 		t.Fatalf("snapshot aliases tracker state: %v", copy)
 	}
 	tracer.Prune(second, "a")
 	tracer.Prune(second, "a")
 	tracer.RemovePeer(first)
-	mesh, _ = s.mesh.snapshot()
+	mesh, _ = s.mesh.snapshot(nil)
 	if len(mesh["a"]) != 0 || len(mesh["b"]) != 0 {
 		t.Fatalf("disconnect did not clear every topic: %v", mesh)
 	}
 	tracer.Leave("a")
 	tracer.Prune(first, "a")
-	mesh, _ = s.mesh.snapshot()
+	mesh, _ = s.mesh.snapshot(nil)
 	if _, exists := mesh["a"]; exists {
 		t.Fatal("trailing PRUNE recreated a departed topic")
 	}
 	tracer.Join("a")
 	tracer.Graft(second, "a")
-	mesh, _ = s.mesh.snapshot()
+	mesh, _ = s.mesh.snapshot(nil)
 	if !reflect.DeepEqual(mesh["a"], []string{second.String()}) {
 		t.Fatalf("rejoined topic retained stale peers: %v", mesh)
 	}
@@ -85,7 +85,7 @@ func TestMeshSnapshotConcurrentCallbacksAndCopies(t *testing.T) {
 			id := corepeer.ID(string(rune('a' + i)))
 			for j := 0; j < 100; j++ {
 				tracker.graft(id, "topic")
-				mesh, _ := tracker.snapshot()
+				mesh, _ := tracker.snapshot(nil)
 				if peers := mesh["topic"]; len(peers) > 0 {
 					peers[0] = "local-copy"
 				}
@@ -94,7 +94,7 @@ func TestMeshSnapshotConcurrentCallbacksAndCopies(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	mesh, _ := tracker.snapshot()
+	mesh, _ := tracker.snapshot(nil)
 	if len(mesh["topic"]) != 0 {
 		t.Fatalf("concurrent tracker retained departed peers: %v", mesh)
 	}
@@ -132,14 +132,25 @@ func TestPeerStatusReportsActualRoutingTableAndClearsOldOverlays(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	node := model.Node{ID: "node", RunID: "run", RoutingPeers: []string{"stale-routing"}, ConnectedPeers: []string{"stale-connection"}, MeshPeers: map[string][]string{"stale-topic": {"stale-peer"}}}
+	node := model.Node{
+		ID: "node", RunID: "run", PeerScores: map[string]float64{"stale": 98},
+		RoutingPeers: []string{"stale-routing"}, ConnectedPeers: []string{"stale-connection"},
+		MeshPeers: map[string][]string{"stale-topic": {"stale-peer"}},
+	}
 	s := &Server{config: model.PeerProcessConfig{Node: node}, host: host, dht: instance, telemetry: newTelemetry(node, endpoint.URL, "", slog.New(slog.NewTextHandler(io.Discard, nil)))}
 	s.mesh.configure(true)
 	s.mesh.graft(ids[0], "actual-topic")
+	s.config.NodeConfig.GossipSub = model.GossipSubConfig{Score: &model.PeerScoreConfig{AppSpecificWeight: 1}, ScoreInspectInterval: "1s"}
+	// Only the first routing peer is also in the score inspection.
+	at := time.Now()
+	s.recordDetailedPeerScores(at, map[corepeer.ID]*pubsub.PeerScoreSnapshot{ids[0]: {Score: 1.5, AppSpecificScore: 1.5}})
 	if err := s.reportStatus(ctx, model.NodeReady, ""); err != nil {
 		t.Fatal(err)
 	}
 	report := <-reports
+	if !reflect.DeepEqual(report.PeerScores, map[string]float64{ids[0].String(): 1.5}) {
+		t.Fatalf("active score report=%v", report.PeerScores)
+	}
 	want := []string{ids[0].String(), ids[1].String()}
 	sort.Strings(want)
 	if !reflect.DeepEqual(report.RoutingPeers, want) || !reflect.DeepEqual(report.MeshPeers, map[string][]string{"actual-topic": {ids[0].String()}}) || len(report.ConnectedPeers) != 0 || report.OverlayObservedAt.IsZero() || report.OverlayObservedAt.Before(report.LastSeen) {
@@ -149,10 +160,14 @@ func TestPeerStatusReportsActualRoutingTableAndClearsOldOverlays(t *testing.T) {
 		instance.RoutingTable().RemovePeer(id)
 	}
 	s.mesh.leave("actual-topic")
+	s.recordDetailedPeerScores(at.Add(time.Second), nil)
 	if err := s.reportStatus(ctx, model.NodeReady, ""); err != nil {
 		t.Fatal(err)
 	}
 	empty := <-reports
+	if len(empty.PeerScores) != 0 || !empty.ScoreSample.Valid() || empty.ScoreSample.Components["total"].Count != 0 || node.PeerScores["stale"] != 98 {
+		t.Fatalf("empty score observation restored stale peers: %v, configured=%v", empty.PeerScores, node.PeerScores)
+	}
 	if len(empty.RoutingPeers) != 0 || len(empty.MeshPeers) != 0 || !empty.OverlayObservedAt.After(report.OverlayObservedAt) {
 		t.Fatalf("empty overlay did not clear old state with a new observation: %+v", empty)
 	}
@@ -186,7 +201,7 @@ func TestNonGossipAndDisabledPubSubHaveNoMesh(t *testing.T) {
 			tracer := &messageTracer{server: s}
 			tracer.Join("topic")
 			tracer.Graft(corepeer.ID("remote"), "topic")
-			routing, mesh, observed := s.overlaySnapshot()
+			routing, mesh, observed := s.overlaySnapshot(nil)
 			if len(routing) != 0 || len(mesh) != 0 || observed.IsZero() {
 				t.Fatalf("inactive overlay reported peers: routing=%v mesh=%v observed=%s", routing, mesh, observed)
 			}
@@ -222,8 +237,8 @@ func TestActualGossipMeshTracksLeaveAndDisconnectWithoutPublishing(t *testing.T)
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 		for {
-			a, _ := first.mesh.snapshot()
-			b, _ := second.mesh.snapshot()
+			a, _ := first.mesh.snapshot(nil)
+			b, _ := second.mesh.snapshot(nil)
 			if ready(a, b) {
 				return
 			}

@@ -23,6 +23,17 @@ func (t *gossipTracer) Trace(event *pubsubpb.TraceEvent) {
 	if event == nil || event.Type == nil {
 		return
 	}
+	switch event.GetType() {
+	case pubsubpb.TraceEvent_PUBLISH_MESSAGE:
+		if event.PublishMessage != nil {
+			t.publishing.record(event.PublishMessage.GetTopic(), event.PublishMessage.MessageID)
+		}
+		return
+	case pubsubpb.TraceEvent_DUPLICATE_MESSAGE, pubsubpb.TraceEvent_DELIVER_MESSAGE:
+		// The raw tracer and subscription reader use the original bytes
+		// to correlate duplicates and deliveries with a publication.
+		return
+	}
 	trace := model.TraceEvent{PeerID: t.peerID, Timestamp: t.telemetry.now(), Fields: map[string]any{"timestampSource": "peer-clock"}}
 	if event.GetTimestamp() > 0 {
 		trace.Fields["timestampSource"] = "libp2p-trace"
@@ -30,11 +41,6 @@ func (t *gossipTracer) Trace(event *pubsubpb.TraceEvent) {
 		trace.Fields["sourceTimestamp"] = time.Unix(0, event.GetTimestamp()).UTC().Format(time.RFC3339Nano)
 	}
 	switch event.GetType() {
-	case pubsubpb.TraceEvent_PUBLISH_MESSAGE:
-		if event.PublishMessage != nil {
-			t.publishing.record(event.PublishMessage.GetTopic(), event.PublishMessage.MessageID)
-		}
-		return
 	case pubsubpb.TraceEvent_ADD_PEER:
 		if event.AddPeer == nil {
 			return
@@ -69,10 +75,6 @@ func (t *gossipTracer) Trace(event *pubsubpb.TraceEvent) {
 		trace.RemotePeerID = peerID(event.RejectMessage.GetReceivedFrom())
 		trace.Fields["pubsubMessageId"] = hex.EncodeToString(event.RejectMessage.GetMessageID())
 		trace.Fields["reason"] = event.RejectMessage.GetReason()
-	case pubsubpb.TraceEvent_DUPLICATE_MESSAGE:
-		// RawTracer has the original bytes needed to correlate the duplicate
-		// with the application's publication. Counting both would double it.
-		return
 	case pubsubpb.TraceEvent_GRAFT:
 		if event.Graft == nil {
 			return
@@ -123,68 +125,78 @@ func (t *gossipTracer) traceControlRPC(trace model.TraceEvent, direction string,
 		return
 	}
 
-	ihaveEntries, ihaveIDs := 0, 0
-	ihaveDetail := map[string][][]byte{}
-	ihaveTopicEntries, ihaveTopicIDs := make(map[string]int), make(map[string]int)
-	for _, entry := range control.GetIhave() {
-		if entry == nil {
-			continue
+	if entries := control.GetIhave(); len(entries) > 0 {
+		ihaveEntries, ihaveIDs := 0, 0
+		ihaveDetail := map[string][][]byte{}
+		ihaveTopicEntries, ihaveTopicIDs := make(map[string]int), make(map[string]int)
+		for _, entry := range entries {
+			if entry == nil {
+				continue
+			}
+			ihaveEntries++
+			ihaveIDs += len(entry.GetMessageIDs())
+			ihaveDetail[entry.GetTopic()] = append(ihaveDetail[entry.GetTopic()], entry.GetMessageIDs()...)
+			addControlTopicCounts(ihaveTopicEntries, ihaveTopicIDs, entry.GetTopic(), len(entry.GetMessageIDs()))
 		}
-		ihaveEntries++
-		ihaveIDs += len(entry.GetMessageIDs())
-		ihaveDetail[entry.GetTopic()] = append(ihaveDetail[entry.GetTopic()], entry.GetMessageIDs()...)
-		addControlTopicCounts(ihaveTopicEntries, ihaveTopicIDs, entry.GetTopic(), len(entry.GetMessageIDs()))
+		t.emitControlRPC(trace, direction, "ihave", ihaveEntries, ihaveIDs, ihaveTopicEntries, ihaveTopicIDs, 0, controlIDDetails(ihaveDetail))
 	}
-	t.emitControlRPC(trace, direction, "ihave", ihaveEntries, ihaveIDs, ihaveTopicEntries, ihaveTopicIDs, 0, controlIDDetails(ihaveDetail))
 
-	iwantEntries, iwantIDs := 0, 0
-	iwantDetail := [][]byte{}
-	for _, entry := range control.GetIwant() {
-		if entry == nil {
-			continue
+	if entries := control.GetIwant(); len(entries) > 0 {
+		iwantEntries, iwantIDs := 0, 0
+		iwantDetail := [][]byte{}
+		for _, entry := range entries {
+			if entry == nil {
+				continue
+			}
+			iwantEntries++
+			iwantIDs += len(entry.GetMessageIDs())
+			iwantDetail = append(iwantDetail, entry.GetMessageIDs()...)
 		}
-		iwantEntries++
-		iwantIDs += len(entry.GetMessageIDs())
-		iwantDetail = append(iwantDetail, entry.GetMessageIDs()...)
+		t.emitControlRPC(trace, direction, "iwant", iwantEntries, iwantIDs, nil, nil, 0, controlIDDetails(map[string][][]byte{"": iwantDetail}))
 	}
-	t.emitControlRPC(trace, direction, "iwant", iwantEntries, iwantIDs, nil, nil, 0, controlIDDetails(map[string][][]byte{"": iwantDetail}))
 
-	idontwantEntries, idontwantIDs := 0, 0
-	idontwantDetail := [][]byte{}
-	for _, entry := range control.GetIdontwant() {
-		if entry == nil {
-			continue
+	if entries := control.GetIdontwant(); len(entries) > 0 {
+		idontwantEntries, idontwantIDs := 0, 0
+		idontwantDetail := [][]byte{}
+		for _, entry := range entries {
+			if entry == nil {
+				continue
+			}
+			idontwantEntries++
+			idontwantIDs += len(entry.GetMessageIDs())
+			idontwantDetail = append(idontwantDetail, entry.GetMessageIDs()...)
 		}
-		idontwantEntries++
-		idontwantIDs += len(entry.GetMessageIDs())
-		idontwantDetail = append(idontwantDetail, entry.GetMessageIDs()...)
+		t.emitControlRPC(trace, direction, "idontwant", idontwantEntries, idontwantIDs, nil, nil, 0, controlIDDetails(map[string][][]byte{"": idontwantDetail}))
 	}
-	t.emitControlRPC(trace, direction, "idontwant", idontwantEntries, idontwantIDs, nil, nil, 0, controlIDDetails(map[string][][]byte{"": idontwantDetail}))
 
-	graftEntries := 0
-	graftTopicEntries := make(map[string]int)
-	for _, entry := range control.GetGraft() {
-		if entry == nil {
-			continue
+	if entries := control.GetGraft(); len(entries) > 0 {
+		graftEntries := 0
+		graftTopicEntries := make(map[string]int)
+		for _, entry := range entries {
+			if entry == nil {
+				continue
+			}
+			graftEntries++
+			addControlTopicCounts(graftTopicEntries, nil, entry.GetTopic(), 0)
 		}
-		graftEntries++
-		addControlTopicCounts(graftTopicEntries, nil, entry.GetTopic(), 0)
+		t.emitControlRPC(trace, direction, "graft", graftEntries, 0, graftTopicEntries, nil, 0, nil)
 	}
-	t.emitControlRPC(trace, direction, "graft", graftEntries, 0, graftTopicEntries, nil, 0, nil)
 
-	pruneEntries, peerExchangeEntries := 0, 0
-	prunePeers := map[string][][]byte{}
-	pruneTopicEntries := make(map[string]int)
-	for _, entry := range control.GetPrune() {
-		if entry == nil {
-			continue
+	if entries := control.GetPrune(); len(entries) > 0 {
+		pruneEntries, peerExchangeEntries := 0, 0
+		prunePeers := map[string][][]byte{}
+		pruneTopicEntries := make(map[string]int)
+		for _, entry := range entries {
+			if entry == nil {
+				continue
+			}
+			pruneEntries++
+			peerExchangeEntries += len(entry.GetPeers())
+			prunePeers[entry.GetTopic()] = append(prunePeers[entry.GetTopic()], entry.GetPeers()...)
+			addControlTopicCounts(pruneTopicEntries, nil, entry.GetTopic(), 0)
 		}
-		pruneEntries++
-		peerExchangeEntries += len(entry.GetPeers())
-		prunePeers[entry.GetTopic()] = append(prunePeers[entry.GetTopic()], entry.GetPeers()...)
-		addControlTopicCounts(pruneTopicEntries, nil, entry.GetTopic(), 0)
+		t.emitControlRPC(trace, direction, "prune", pruneEntries, 0, pruneTopicEntries, nil, peerExchangeEntries, peerExchangeDetails(prunePeers))
 	}
-	t.emitControlRPC(trace, direction, "prune", pruneEntries, 0, pruneTopicEntries, nil, peerExchangeEntries, peerExchangeDetails(prunePeers))
 }
 
 func (t *gossipTracer) emitControlRPC(trace model.TraceEvent, direction, controlType string, entries, messageIDs int, topicEntries, topicMessageIDs map[string]int, peerExchangeEntries int, details map[string]any) {
@@ -193,20 +205,15 @@ func (t *gossipTracer) emitControlRPC(trace model.TraceEvent, direction, control
 	}
 	trace.Type = direction + "_" + controlType
 	trace.Topic = ""
-	base := maps.Clone(trace.Fields)
-	trace.Fields = map[string]any{
-		"direction":      direction,
-		"controlType":    controlType,
-		"rpcCount":       1,
-		"controlEntries": entries,
-		"messageIdCount": messageIDs,
-	}
-	for key, value := range base {
-		trace.Fields[key] = value
-	}
-	for key, value := range details {
-		trace.Fields[key] = value
-	}
+	base := trace.Fields
+	trace.Fields = make(map[string]any, len(base)+len(details)+7)
+	trace.Fields["direction"] = direction
+	trace.Fields["controlType"] = controlType
+	trace.Fields["rpcCount"] = 1
+	trace.Fields["controlEntries"] = entries
+	trace.Fields["messageIdCount"] = messageIDs
+	maps.Copy(trace.Fields, base)
+	maps.Copy(trace.Fields, details)
 	if peerExchangeEntries > 0 {
 		trace.Fields["peerExchangeCount"] = peerExchangeEntries
 	}

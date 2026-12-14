@@ -184,9 +184,16 @@ func (s *Server) connectDiscoveryRound(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if s.pubsub == nil || len(s.pubsub.ListPeers(topic)) < target {
-			plans = append(plans, discoveryTopicPlan{topic: topic})
+		if s.pubsub != nil {
+			count, err := s.pubsub.TopicPeerCount(ctx, topic)
+			if err != nil {
+				return
+			}
+			if count >= target {
+				continue
+			}
 		}
+		plans = append(plans, discoveryTopicPlan{topic: topic})
 	}
 	if len(plans) == 0 {
 		return
@@ -226,7 +233,11 @@ func (s *Server) connectDiscoveryRound(ctx context.Context) {
 		}
 		plan.needed = target
 		if s.pubsub != nil {
-			plan.needed -= len(s.pubsub.ListPeers(plan.topic))
+			count, err := s.pubsub.TopicPeerCount(ctx, plan.topic)
+			if err != nil {
+				return
+			}
+			plan.needed -= count
 		}
 		if plan.needed <= 0 || len(plan.candidates) == 0 {
 			continue

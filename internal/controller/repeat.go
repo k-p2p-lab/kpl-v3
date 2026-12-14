@@ -142,9 +142,7 @@ func (s *Server) startScenarioRepeated(parent context.Context, raw []byte, repet
 		s.repeatBatches[experiment.ID] = batch
 		s.cancels[experiment.ID] = cancel
 	}
-	s.enqueueExperimentsLocked(ctx, batch, experiments, spec)
-	first, _ := s.state.experimentWithTiming(experiments[0].ID)
-	return first, nil
+	return s.enqueueExperimentsLocked(ctx, batch, experiments, spec), nil
 }
 
 // Caller holds cancelMu; the global order is cancelMu -> persistMu -> state.mu.

@@ -19,6 +19,70 @@ import (
 	discimpl "github.com/libp2p/go-libp2p/p2p/discovery/backoff"
 )
 
+func TestKPLLifecycleTopicPeerCount(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lifetime, stop := context.WithCancel(ctx)
+	defer stop()
+	p := &PubSub{
+		ctx:   lifetime,
+		eval:  make(chan func()),
+		peers: map[peer.ID]*rpcQueue{"both": nil, "other": nil},
+		topics: map[string]map[peer.ID]struct{}{
+			"topic": {"both": {}, "disconnected": {}},
+		},
+	}
+
+	// Cancel after admission, while the router still owns the query.
+	query, abandon := context.WithCancel(ctx)
+	defer abandon()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.TopicPeerCount(query, "topic")
+		done <- err
+	}()
+	var late func()
+	select {
+	case late = <-p.eval:
+	case <-ctx.Done():
+		t.Fatal("query did not reach the router")
+	}
+	abandon()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting for reply: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("canceled query waited for the router's reply")
+	}
+
+	// A late reply must leave the router available for the next call.
+	go func() {
+		late()
+		for {
+			select {
+			case f := <-p.eval:
+				f()
+			case <-lifetime.Done():
+				return
+			}
+		}
+	}()
+	for topic, want := range map[string]int{"": 2, "topic": 1, "absent": 0} {
+		if n, err := p.TopicPeerCount(ctx, topic); err != nil || n != want {
+			t.Fatalf("topic %q: count=%d, want=%d, err=%v", topic, n, want, err)
+		}
+	}
+	if _, err := p.TopicPeerCount(query, "topic"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled query: %v", err)
+	}
+	stop()
+	if _, err := p.TopicPeerCount(ctx, "topic"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stopped router: %v", err)
+	}
+}
+
 type kplStreamGateHost struct {
 	host.Host
 	entered chan struct{}
@@ -367,6 +431,24 @@ type kplQueueWaitContext struct {
 func (c *kplQueueWaitContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.checked) })
 	return c.Context.Done()
+}
+
+func TestKPLLifecycleRPCQueueReleasesBacklogOnClose(t *testing.T) {
+	q := newRpcQueue(2)
+	if err := q.Push(&RPC{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.UrgentPush(&RPC{}, false); err != nil {
+		t.Fatal(err)
+	}
+	q.Close()
+	q.Close()
+	if _, err := q.Pop(context.Background()); !errors.Is(err, ErrQueueClosed) {
+		t.Fatalf("read from closed queue: %v", err)
+	}
+	if q.queue.normal != nil || q.queue.priority != nil {
+		t.Fatalf("closed queue retained %d unreachable RPCs", q.queue.Len())
+	}
 }
 
 func TestKPLLifecycleRPCQueueCancellation(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -59,6 +60,171 @@ func waitDockerCall(t *testing.T, path, command string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("Docker %s did not start", command)
+}
+
+func TestRequestedStopLetsPeerFinishBeforeRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   int
+	}{
+		{"completed", http.StatusNoContent, 0},
+		{"already stopped", http.StatusNotModified, 0},
+		{"drain failed", http.StatusNoContent, 124},
+		{"grace expired", http.StatusNoContent, 137},
+		{"gone before exit check", http.StatusNotFound, 0},
+		{"stop failed", http.StatusInternalServerError, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, path := newContainerTestServer(t, nil)
+			waiting, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+			waits, stops := 0, 0
+			s.docker.waitClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodPost {
+					t.Errorf("unexpected Docker method %s", r.Method)
+				}
+				reply := func(status int, body string) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				switch r.URL.Path {
+				case "/containers/" + fakeContainerID + "/wait":
+					waits++
+					if waits == 1 {
+						close(waiting)
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					return reply(http.StatusOK, fmt.Sprintf(`{"StatusCode":%d}`, tc.code))
+				case "/containers/" + fakeContainerID + "/stop":
+					deadline, ok := r.Context().Deadline()
+					if !ok || time.Until(deadline) > 40*time.Second || r.URL.Query().Get("t") != "35" {
+						t.Errorf("invalid Docker stop budget: %v %s", deadline, r.URL)
+					}
+					stops++
+					if stops == 1 {
+						close(stopping)
+					}
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						t.Error("stop used the canceled Peer context")
+						return nil, r.Context().Err()
+					}
+					return reply(tc.status, "")
+				default:
+					return nil, fmt.Errorf("unexpected route %s", r.URL)
+				}
+			})
+			_, err := s.createNode(t.Context(), model.CreateNodeRequest{ID: "peer", RunID: "run", Group: "workers", Generation: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-waiting:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Peer did not start")
+			}
+			s.stopRunGeneration("run", 2)
+			s.mu.RLock()
+			done := s.processes["peer"].done
+			s.mu.RUnlock()
+			select {
+			case <-stopping:
+			case <-done:
+				t.Fatal("removed running Peer without requesting graceful shutdown")
+			case <-time.After(5 * time.Second):
+				t.Fatal("stop did not reach Docker")
+			}
+			for _, call := range dockerCalls(t, path) {
+				if call.Args[0] == "rm" {
+					t.Fatal("removed Peer before its final telemetry drain")
+				}
+			}
+			s.mu.RLock()
+			used := s.capacityUsedLocked()
+			s.mu.RUnlock()
+			if used != 1 {
+				t.Fatalf("released capacity during stop: %d", used)
+			}
+			close(release)
+			if err := s.waitStopped(5 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			node := s.snapshot().Nodes[0]
+			wantWarning := tc.status == http.StatusInternalServerError || tc.status == http.StatusNotFound
+			events, err := s.spool.loadPrefix()
+			if err != nil || len(events) != 1 || events[0].Type != "measurement_terminated" {
+				t.Fatalf("termination evidence: %v %v", events, err)
+			}
+			value, inStatus := node.Metadata["peerShutdownUnconfirmed"]
+			warning, inEvent := events[0].Fields["peerShutdownUnconfirmed"]
+			if inStatus != wantWarning || inEvent != wantWarning || (wantWarning && (value != "true" || warning != true)) {
+				t.Fatalf("unconfirmed shutdown: metadata=%q event=%v want warning=%t", value, warning, wantWarning)
+			}
+			wantStops := 1
+			if tc.status == http.StatusInternalServerError {
+				wantStops++
+			}
+			if stops != wantStops {
+				t.Fatalf("stop requests = %d, want %d", stops, wantStops)
+			}
+			if node.Metadata["cleanupComplete"] != "true" || s.docker.activeWaits.Load() != 0 {
+				t.Fatalf("incomplete removal: %+v", node)
+			}
+			calls := dockerCalls(t, path)
+			if args := calls[len(calls)-1].Args; strings.Join(args, " ") != "rm --force "+fakeContainerID {
+				t.Fatalf("did not remove the exact container: %v", args)
+			}
+			if tc.code != 0 {
+				if node.State != model.NodeFailed || !strings.Contains(node.Error, fmt.Sprintf("exited with code %d", tc.code)) {
+					t.Fatalf("lost confirmed failure: %+v", node)
+				}
+			} else if node.State != model.NodeStopped {
+				t.Fatalf("cleanup did not finish: %+v", node)
+			}
+		})
+	}
+}
+
+func TestLostWaitStopsPeerAndRetainsFailure(t *testing.T) {
+	s, path := newContainerTestServer(t, nil)
+	waits, stops := 0, 0
+	s.docker.waitClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/containers/" + fakeContainerID + "/wait":
+			waits++
+			if stops == 0 {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"StatusCode":0}`))}, nil
+		case "/containers/" + fakeContainerID + "/stop":
+			stops++
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		default:
+			return nil, fmt.Errorf("unexpected route %s", r.URL)
+		}
+	})
+	if _, err := s.createNode(t.Context(), model.CreateNodeRequest{ID: "peer", RunID: "run", Group: "workers", Generation: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.waitStopped(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	node := s.snapshot().Nodes[0]
+	if waits != 3 || stops != 1 || node.State != model.NodeFailed || !strings.Contains(node.Error, "HTTP 503") || node.Metadata["cleanupComplete"] != "true" {
+		t.Fatalf("waits=%d stops=%d node=%+v", waits, stops, node)
+	}
+	calls := dockerCalls(t, path)
+	if args := calls[len(calls)-1].Args; strings.Join(args, " ") != "rm --force "+fakeContainerID {
+		t.Fatalf("missing container removal: %v", args)
+	}
 }
 
 func TestContainerLifecycleStopsAndReportsCleanupFailures(t *testing.T) {

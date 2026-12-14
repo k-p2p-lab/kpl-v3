@@ -453,9 +453,7 @@ func (s *Server) resumeScenarioBatchExpected(parent context.Context, id string, 
 		s.cancels[memberID] = cancel
 	}
 	s.state.notify()
-	s.enqueueExperimentsLocked(ctx, batch, pending, spec)
-	first, _ := s.state.experimentWithTiming(pending[0].ID)
-	return first, nil
+	return s.enqueueExperimentsLocked(ctx, batch, pending, spec), nil
 }
 
 func readResumeFile(root *os.Root, name string, limit int) ([]byte, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -18,6 +19,30 @@ import (
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 )
+
+func TestPeerStopKeepsIndependentShutdownErrors(t *testing.T) {
+	bootstrap := fmt.Errorf("bootstrap: %w", context.Canceled)
+	for _, err := range []error{context.Canceled, bootstrap, errors.Join(bootstrap, context.Canceled)} {
+		if !onlyPeerCancellation(err) {
+			t.Errorf("expected a requested stop: %v", err)
+		}
+	}
+	for _, err := range []error{
+		context.DeadlineExceeded,
+		errors.Join(bootstrap, fmt.Errorf("drain peer telemetry: %w", context.DeadlineExceeded)),
+		fmt.Errorf("shutdown: %w", errors.Join(context.Canceled, io.ErrUnexpectedEOF)),
+		errors.Join(errors.New("failed to close"), bootstrap),
+	} {
+		if onlyPeerCancellation(err) {
+			t.Errorf("lost independent shutdown failure: %v", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := Run(ctx, "", nil); err == nil {
+		t.Fatal("stop masked a peer config failure")
+	}
+}
 
 func TestPeerShutdownWaitsForTopicConsumers(t *testing.T) {
 	for _, router := range []string{"gossipsub", "floodsub", "randomsub"} {
@@ -58,6 +83,15 @@ func TestPeerShutdownWaitsForTopicConsumers(t *testing.T) {
 			}
 			if !s.telemetry.measurementStopped {
 				t.Fatal("consumers did not finish the final measurement callback")
+			}
+			// The context bounds further waiting. Already-finished consumers
+			// must not become a timeout if an earlier drain used that budget.
+			expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			defer cancelExpired()
+			for range 32 {
+				if err := s.drainPubSubCallbacks(expired); err != nil {
+					t.Fatalf("reported an error for already-finished consumers: %v", err)
+				}
 			}
 		})
 	}

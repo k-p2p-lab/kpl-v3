@@ -91,7 +91,7 @@ func TestPeerIntentSyncFailureRestartKeepsDurableTerminationIdentity(t *testing.
 	for _, reappears := range []bool{false, true} {
 		t.Run(map[bool]string{false: "removed", true: "reappeared"}[reappears], func(t *testing.T) {
 			s := historyTestServer(t)
-			node := model.Node{ID: "restart-intent-peer", RunID: "restart-intent-run", AgentID: s.config.ID, State: model.NodeStopping, StartedAt: time.Now().UTC(), Metadata: map[string]string{}}
+			node := model.Node{ID: "restart-intent-peer", RunID: "restart-intent-run", AgentID: s.config.ID, State: model.NodeStopping, StartedAt: time.Now().UTC(), Metadata: map[string]string{"peerShutdownUnconfirmed": "true"}}
 			proc := &process{node: node}
 			if _, err := s.beginPeerIntent(proc, node); err != nil {
 				t.Fatal(err)
@@ -103,7 +103,7 @@ func TestPeerIntentSyncFailureRestartKeepsDurableTerminationIdentity(t *testing.
 			directory := filepath.Dir(path)
 			t.Cleanup(func() { _ = os.Chmod(directory, 0700) })
 			fault := &intentDirectorySyncFailure{directory: directory, intentPath: path}
-			event := model.TraceEvent{RunID: node.RunID, NodeID: node.ID, Type: "measurement_terminated", Timestamp: time.Now().UTC(), Fields: map[string]any{"fault": fault}}
+			event := model.TraceEvent{RunID: node.RunID, NodeID: node.ID, Type: "measurement_terminated", Timestamp: time.Now().UTC(), Fields: map[string]any{"fault": fault, "peerShutdownUnconfirmed": true}}
 			if err := s.completePeerIntent(proc, event, model.NodeStopped, ""); !errors.Is(err, os.ErrPermission) {
 				t.Fatalf("fixture did not leave an unconfirmed removal sync: %v", err)
 			}
@@ -144,6 +144,9 @@ func TestPeerIntentSyncFailureRestartKeepsDurableTerminationIdentity(t *testing.
 				t.Fatalf("restart lost accepted termination evidence: %d %v", len(events), err)
 			}
 			for _, event := range events {
+				if event.Fields["peerShutdownUnconfirmed"] != true {
+					t.Fatal("restart lost the shutdown warning")
+				}
 				if event.EventID != saved.TerminationID || !event.Timestamp.Equal(saved.TerminatedAt) {
 					t.Fatalf("recovery changed the durable termination identity: %+v", event)
 				}

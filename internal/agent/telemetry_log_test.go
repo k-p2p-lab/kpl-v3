@@ -266,6 +266,98 @@ func TestTelemetryRawWindowFillsByteBudgetAndPreservesJSON(t *testing.T) {
 	}
 }
 
+func TestTelemetryWindowPreservesMixedSegmentsAndPartialAcks(t *testing.T) {
+	dir := t.TempDir()
+	spool, err := readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := "[\n {\"runId\":\"a\",\"eventId\":\"delivered\"},\n  {\"runId\":\"b\",\"eventId\":\"legacy\"} ,\n {\"eventId\":\"legacy2\"}\n]"
+	path := filepath.Join(spool.directory, "00000000000000000001-old.json")
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".ack", []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	spool, err = readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"one", "two"} {
+		if err := spool.append([]model.TraceEvent{
+			{EventID: id, Fields: map[string]any{"n": json.Number("9007199254740993")}},
+			{EventID: id + "\nlast"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Recovery leaves the prior log immutable. The next write starts a new segment.
+		spool, err = readTelemetrySpool(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"legacy", "legacy2", "one", "one\nlast", "two", "two\nlast"}
+	for len(want) > 0 {
+		data, count, err := spool.marshalPrefix("a&b")
+		if err != nil || count != len(want) {
+			t.Fatalf("prefix count=%d want=%d error=%v", count, len(want), err)
+		}
+		batch, err := model.DecodeEventBatch(bytes.NewReader(data))
+		if err != nil || batch.AgentID != "a&b" || len(batch.Events) != count {
+			t.Fatalf("bad envelope %s: %v", data, err)
+		}
+		for i, event := range batch.Events {
+			if event.EventID != want[i] {
+				t.Fatalf("event %d is %q, want %q", i, event.EventID, want[i])
+			}
+			if (event.EventID == "one" || event.EventID == "two") && event.Fields["n"] != json.Number("9007199254740993") {
+				t.Fatalf("number changed: %v", event.Fields)
+			}
+		}
+		if n, err := spool.acknowledge(1); n != 1 || err != nil {
+			t.Fatalf("acknowledged %d: %v", n, err)
+		}
+		want = want[1:]
+	}
+}
+
+func TestTelemetryWindowRejectsDamagedLineBoundaries(t *testing.T) {
+	for _, damage := range []string{"separator", "final newline", "event"} {
+		t.Run(damage, func(t *testing.T) {
+			spool, err := readTelemetrySpool(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := spool.append([]model.TraceEvent{{EventID: "one"}, {EventID: "two"}}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(spool.directory, spool.active.name)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch damage {
+			case "separator":
+				data[spool.records[0].size] = ','
+			case "final newline":
+				data = data[:len(data)-1]
+			case "event":
+				data[spool.records[1].offset] = '!'
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if data, n, err := spool.marshalPrefix("agent"); err == nil || n != 0 || len(data) != 0 {
+				t.Fatalf("damaged spool exposed %d records, err=%v", n, err)
+			}
+			if len(spool.records) != 2 || spool.active.ack != 0 {
+				t.Fatal("invalid window advanced the queue")
+			}
+		})
+	}
+}
+
 func TestTelemetryLogRecoversInterruptedPayloadAndAckTails(t *testing.T) {
 	for _, tail := range []string{"payload", "partial-ack", "torn-ack"} {
 		t.Run(tail, func(t *testing.T) {

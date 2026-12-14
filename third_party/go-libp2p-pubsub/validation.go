@@ -172,13 +172,14 @@ func waitForTraceCompletion(ctx context.Context, done <-chan struct{}) error {
 	select {
 	case <-done:
 		return nil
-	default:
-	}
-	select {
-	case <-done:
-		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		// Both signals may be ready when the waiter resumes.
+		select {
+		case <-done:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }
 

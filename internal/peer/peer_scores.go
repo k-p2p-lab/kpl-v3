@@ -77,10 +77,7 @@ func (s *Server) recordDetailedPeerScores(sampledAt time.Time, scores map[peer.I
 	values := make(map[string]float64, len(model.ScoreComponentKeys))
 	for id, score := range scores {
 		if score != nil && model.FiniteScore(score.Score) {
-			text, ok := previousIDs[id]
-			if !ok {
-				text = id.String()
-			}
+			text := previousIDs.lookup(id)
 			ids[id] = text
 			totals[text] = score.Score
 		}

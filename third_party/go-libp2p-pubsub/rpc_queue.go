@@ -146,6 +146,9 @@ func (q *rpcQueue) Close() {
 	defer q.queueMu.Unlock()
 
 	q.closed = true
+	// Pop cannot return queued entries after close. A blocked writer may
+	// still hold the queue, so drop both backlogs without touching its RPC.
+	q.queue = priorityQueue{}
 	q.dataAvailable.Broadcast()
 	q.spaceAvailable.Broadcast()
 }

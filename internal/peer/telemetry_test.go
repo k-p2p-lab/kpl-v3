@@ -42,6 +42,161 @@ func BenchmarkTelemetryEnqueue(b *testing.B) {
 
 func (fn telemetryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
 
+func TestTelemetryShutdownKeepsInFlightAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantStarts []time.Duration
+		wantIDs    []string
+	}{
+		{"stored", 204, []time.Duration{0, 100 * time.Millisecond}, []string{"first", "last"}},
+		{"busy", 503, []time.Duration{0, 1100 * time.Millisecond, 1100 * time.Millisecond}, []string{"first", "first", "last"}},
+		{"request timeout", 0, []time.Duration{0, 5 * time.Second, 5 * time.Second}, []string{"first", "first", "last"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tel := newTelemetry(model.Node{ID: "peer"}, "http://agent", "", nil)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var first time.Time
+				var starts []time.Duration
+				var ids []string
+				entered := make(chan struct{})
+				tel.client.Transport = telemetryTransport(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					var batch model.EventBatch
+					if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+						return nil, err
+					}
+					if first.IsZero() {
+						first = time.Now()
+					}
+					starts = append(starts, time.Since(first))
+					for _, event := range batch.Events {
+						ids = append(ids, event.EventID)
+					}
+					w := httptest.NewRecorder()
+					if len(starts) == 1 {
+						close(entered)
+						if tc.status == 0 {
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+						select {
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						case <-time.After(100 * time.Millisecond):
+						}
+						if tc.status == http.StatusServiceUnavailable {
+							w.Header().Set("Retry-After", "1")
+						}
+						w.WriteHeader(tc.status)
+					} else {
+						w.WriteHeader(http.StatusNoContent)
+					}
+					return w.Result(), nil
+				})
+				tel.emit(model.TraceEvent{EventID: "first"})
+				done := make(chan error, 1)
+				go func() { done <- tel.run(ctx) }()
+				<-entered
+				tel.emit(model.TraceEvent{EventID: "last"})
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(starts, tc.wantStarts) || !reflect.DeepEqual(ids, tc.wantIDs) {
+					t.Fatalf("shutdown requests started at %v with events %v, want %v with %v", starts, ids, tc.wantStarts, tc.wantIDs)
+				}
+			})
+		})
+	}
+}
+
+func TestTelemetryAcknowledgedAtShutdownDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"empty", nil},
+		{"queued", context.DeadlineExceeded},
+		{"drop notice", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tel := newTelemetry(model.Node{ID: "peer"}, "http://agent", "", nil)
+				tel.shutdownTimeout = 300 * time.Millisecond
+				entered := make(chan struct{})
+				attempts := 0
+				tel.client.Transport = telemetryTransport(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					attempts++
+					if attempts == 1 {
+						close(entered)
+					}
+					// The Agent has committed the request. The caller resumes
+					// with its acknowledgement as the drain deadline expires.
+					w := httptest.NewRecorder()
+					w.WriteHeader(http.StatusNoContent)
+					<-r.Context().Done()
+					return w.Result(), nil
+				})
+				tel.emit(model.TraceEvent{EventID: "first"})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- tel.run(ctx) }()
+				<-entered
+				switch tc.name {
+				case "drop notice":
+					tel.dropped.Add(1)
+				case "queued":
+					tel.emit(model.TraceEvent{EventID: "last"})
+				}
+				start := time.Now()
+				cancel()
+				err := <-done
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("shutdown error=%v, want %v", err, tc.want)
+				}
+				if attempts != 1 || time.Since(start) != tel.shutdownTimeout {
+					t.Fatalf("attempts=%d elapsed=%v", attempts, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestTelemetryShutdownBudgetIncludesInFlightRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tel := newTelemetry(model.Node{ID: "peer"}, "http://agent", "", nil)
+		tel.shutdownTimeout = 300 * time.Millisecond
+		entered := make(chan struct{})
+		attempts := 0
+		tel.client.Transport = telemetryTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			attempts++
+			if attempts == 1 {
+				close(entered)
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		tel.emit(model.TraceEvent{EventID: "first"})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- tel.run(ctx) }()
+		<-entered
+		start := time.Now()
+		cancel()
+		err := <-done
+		if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 || time.Since(start) != tel.shutdownTimeout {
+			t.Fatalf("attempts=%d elapsed=%v error=%v", attempts, time.Since(start), err)
+		}
+	})
+}
+
 // A second encoding produces different JSON even for the same event ID.
 type telemetryEncodingProbe struct{ calls int }
 

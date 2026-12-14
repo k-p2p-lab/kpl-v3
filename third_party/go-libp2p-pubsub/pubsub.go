@@ -1419,6 +1419,53 @@ type listPeerReq struct {
 	topic string
 }
 
+// TopicPeerCount returns the number of connected topic peers that ListPeers
+// would return, without allocating the list. An empty topic counts all peers.
+// Cancellation can interrupt either admission to the router or the reply.
+func (p *PubSub) TopicPeerCount(ctx context.Context, topic string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
+	// The router must never block on a caller that has stopped waiting.
+	out := make(chan int, 1)
+	select {
+	case p.eval <- func() {
+		if topic == "" {
+			out <- len(p.peers)
+			return
+		}
+		n := 0
+		for id := range p.topics[topic] {
+			if _, ok := p.peers[id]; ok {
+				n++
+			}
+		}
+		out <- n
+	}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-p.ctx.Done():
+		return 0, p.ctx.Err()
+	}
+	select {
+	case n := <-out:
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if err := p.ctx.Err(); err != nil {
+			return 0, err
+		}
+		return n, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-p.ctx.Done():
+		return 0, p.ctx.Err()
+	}
+}
+
 // ListPeers returns a list of peers we are connected to in the given topic.
 func (p *PubSub) ListPeers(topic string) []peer.ID {
 	out := make(chan []peer.ID)

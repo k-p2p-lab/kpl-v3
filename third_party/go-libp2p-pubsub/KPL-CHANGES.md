@@ -12,7 +12,7 @@ The shared `getDefaultHosts` test helper listens on loopback TCP to match the KP
 
 ## Score inspection
 
-The `score.go` patch adds an optional `TimedPeerScoreInspectFn` callback with the snapshot timestamp. The extended inspector includes topic `InMesh`, `MeshMessageDeliveriesActive` and `MeshFailurePenalty`, captured under the existing score lock. Callbacks remain asynchronous. Scoring arithmetic and decay are unchanged.
+The `score.go` patch adds an optional `TimedPeerScoreInspectFn` callback with the snapshot timestamp. The extended inspector includes topic `InMesh`, `MeshMessageDeliveriesActive` and `MeshFailurePenalty`, captured under the existing score lock. For extended and timed snapshots, the inspector records the P5 application score and P6 IP colocation factor used in the total. This samples the application callback once per scored peer per inspection. Callbacks remain asynchronous. Scoring arithmetic and decay are unchanged.
 
 After cancellation, `PubSub.WaitForTimedScoreInspections(ctx)` lets the Peer wait for the last snapshot and all earlier timed callbacks before closing its telemetry queue. The caller's context bounds the wait. Simple and extended inspectors keep their original behavior.
 
@@ -41,6 +41,7 @@ Modified upstream implementation files are `blacklist.go`, `score.go`, `pubsub.g
 
 ## Resource lifetime
 
+- `TopicPeerCount(ctx, topic)` counts the same connected subscribers as `ListPeers(topic)` on the router loop. Status reports, readiness checks and topic discovery can cancel the query before admission or while waiting for its buffered reply.
 - Failed default GossipSub construction closes its owned address book. PubSub starts the backoff and seen-message cache workers only after option, signature and discovery setup succeeds.
 - A failed or closed address-book event subscription leaves the book available until PubSub cancellation, then closes it exactly once. A closed event stream waits for cancellation without polling. These paths repair resource handling inherited from v0.13.1.
 - Initial heartbeat and direct-peer connection delays stop on context cancellation. Initial direct-peer queue sends also stop on cancellation.
@@ -51,10 +52,11 @@ Modified upstream implementation files are `blacklist.go`, `score.go`, `pubsub.g
 - The PubSub event loop checks for cancellation between callbacks. Queued RPCs can no longer repeatedly win the shutdown select while a Peer is draining.
 - A relay handle releases its reference once even when canceled concurrently. Duplicate subscription cancellation leaves the terminal error unchanged. Topic close and event handler cancellation synchronize access to the handler set.
 - Discovery requests waiting for queue space stop on shutdown. Publications using `WithReadiness` respect callback errors and cancellation both with and without a discovery service.
-- An empty outbound RPC queue synchronizes the cancellation wakeup with waiter registration so an idle reader can exit without another RPC. Buffered reads skip cancellation callback registration.
+- An empty outbound RPC queue synchronizes the cancellation wakeup with waiter registration so an idle reader can exit without another RPC. Buffered reads skip cancellation callback registration. Closing a queue releases its pending normal and urgent RPC references even if the writer is still finishing an earlier RPC.
 - Periodic direct-peer reconnects use the bounded connector queue without spawning blocked senders; peers that do not fit are retried on a later eligible heartbeat.
 - Accepted asynchronous validation stops waiting for a full delivery queue on PubSub cancellation, releasing its global throttle even after the router event loop has exited.
 - After cancellation, `PubSub.WaitForMessageTraces(ctx)` waits for routing callbacks, validation workers and asynchronous validation results that can still emit duplicate or rejection traces. Workers stop accepting queued work on cancellation. The caller remains responsible for local publication and subscription handlers. The wait has no effect on validation decisions or delivery during normal operation. See `validation.go` and `kpl_validation_shutdown_test.go`.
+- Shutdown waits accept an already completed callback even when the caller's deadline has expired. Concurrent and repeated inbound waits share one completion signal after cancellation. An idle policy returns immediately without starting a waiter goroutine.
 
 `kpl_lifecycle_test.go` covers failed construction, canceled timers and queue waits, and reconnects after queue capacity becomes available. `kpl_lifecycle_audit_test.go` also covers caller-owned Host/router reuse, successful shutdown, repeated queue progress and failed/closed event subscriptions.
 

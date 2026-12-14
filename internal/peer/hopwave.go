@@ -4,8 +4,8 @@ import pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 
 // Use the same application byte count as delivery telemetry at every hop.
 func hopwavePayloadSize(data []byte) int {
-	if payload, ok := decodeEnvelope(data); ok {
-		return len(payload.Payload)
+	if _, size, ok := decodeEnvelopeMetadata(data); ok {
+		return size
 	}
 	return len(data)
 }

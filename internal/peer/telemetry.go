@@ -370,6 +370,25 @@ func (t *telemetry) run(ctx context.Context) error {
 	if retry <= 0 {
 		retry = 250 * time.Millisecond
 	}
+	// Stopping producers must not abort a POST already being committed by
+	// the Agent. Start the drain budget at the stop signal, even while the
+	// sender is waiting for that request's acknowledgement or Retry-After.
+	deliveryCtx, stopDelivery := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopDelivery()
+	type drainWindow struct {
+		ctx    context.Context
+		cancel context.CancelFunc
+	}
+	draining := make(chan drainWindow, 1)
+	stopWatch := context.AfterFunc(ctx, func() {
+		deadline, cancel := context.WithTimeout(context.Background(), timeout)
+		context.AfterFunc(deadline, stopDelivery)
+		t.mu.Lock()
+		t.sealed = true
+		t.mu.Unlock()
+		draining <- drainWindow{deadline, cancel}
+	})
+	defer stopWatch()
 	var drainCtx context.Context
 	var nextAttempt, agentNotBefore time.Time
 	var pending telemetryRequest
@@ -377,20 +396,24 @@ func (t *telemetry) run(ctx context.Context) error {
 	flush := false
 	for {
 		if ctx.Err() != nil && drainCtx == nil {
-			var drainCancel context.CancelFunc
-			drainCtx, drainCancel = context.WithTimeout(context.Background(), timeout)
-			defer drainCancel() // This transition happens once; keep cancellation with its context.
+			window := <-draining
+			drainCtx = window.ctx
+			defer window.cancel()
 			// Shutdown can interrupt the ordinary retry delay, but the Agent's
 			// explicit 503 admission deadline still applies to this same batch.
 			nextAttempt = agentNotBefore
-			t.mu.Lock()
-			t.sealed = true
-			t.mu.Unlock()
 		}
-		activeCtx := ctx
+		activeCtx := deliveryCtx
+		wake := ctx.Done()
 		if drainCtx != nil {
 			activeCtx = drainCtx
+			wake = drainCtx.Done()
 			if err := drainCtx.Err(); err != nil {
+				// A final 204 can arrive as the deadline expires. The queue
+				// was sealed before we received the drain window.
+				if len(batch) == 0 && len(t.events) == 0 && t.dropped.Load() == 0 {
+					return nil
+				}
 				return fmt.Errorf("drain peer telemetry (%d queued, %d pending): %w", len(t.events), len(batch), err)
 			}
 		}
@@ -398,7 +421,7 @@ func (t *telemetry) run(ctx context.Context) error {
 			if delay := time.Until(nextAttempt); delay > 0 {
 				wait := time.NewTimer(delay)
 				select {
-				case <-activeCtx.Done():
+				case <-wake:
 				case <-wait.C:
 				}
 				wait.Stop()

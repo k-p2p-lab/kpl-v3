@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -30,6 +31,10 @@ const (
 	managedContainerLabel  = "io.kpl.managed=true"
 	dockerAdmissionTimeout = 45 * time.Second
 	dockerStartupTimeout   = 45 * time.Second
+	// Allow five seconds each for HTTP and PubSub, twenty for telemetry
+	// and a margin for closing the host. Bound the Engine request separately.
+	peerStopGrace          = 35 * time.Second
+	peerStopTimeout        = peerStopGrace + 5*time.Second
 	dockerReconcileWorkers = 4
 )
 
@@ -316,20 +321,15 @@ func (d *dockerRuntime) wait(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := d.waitClient.Do(req)
+	status, data, err := d.peerRequest(req, (64<<10)+1)
 	if err != nil {
 		return fmt.Errorf("wait for peer container: %w", err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
-	if err != nil {
-		return fmt.Errorf("read Docker wait response: %w", err)
 	}
 	if len(data) > 64<<10 {
 		return errors.New("Docker wait response exceeds size limit")
 	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Docker wait returned HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(data))
+	if status != http.StatusOK {
+		return fmt.Errorf("Docker wait returned HTTP %d: %s", status, bytes.TrimSpace(data))
 	}
 	var result struct {
 		StatusCode *int64
@@ -352,6 +352,68 @@ func (d *dockerRuntime) wait(ctx context.Context, id string) error {
 		return fmt.Errorf("%w with code %d", errPeerContainerExit, code)
 	}
 	return nil
+}
+
+// Only a confirmed container ID from this admission may be signaled. Use
+// the same Engine socket as wait, without spawning a CLI per draining Peer.
+func (d *dockerRuntime) stopPeer(ctx context.Context, id string) error {
+	if !dockerContainerID.MatchString(id) {
+		return fmt.Errorf("invalid peer container ID")
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, peerStopTimeout)
+	defer cancel()
+	endpoint := d.waitURL + "/containers/" + id + "/stop?t=" + strconv.Itoa(int(peerStopGrace/time.Second))
+	req, err := http.NewRequestWithContext(stopCtx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	status, _, err := d.peerRequest(req, 0)
+	if err != nil {
+		return fmt.Errorf("stop peer container: %w", err)
+	}
+	switch status {
+	case http.StatusNoContent, http.StatusNotModified:
+		// Stop confirms termination but carries no exit code. Recover that
+		// evidence before rm also removes the container's logs.
+		exitCtx, cancelExit := context.WithTimeout(stopCtx, 5*time.Second)
+		defer cancelExit()
+		return d.wait(exitCtx, id)
+	default:
+		// A 404 can establish absence during removal, but supplies no
+		// evidence of how this previously running Peer exited.
+		return fmt.Errorf("Docker stop returned HTTP %d", status)
+	}
+}
+
+// Only for bodyless wait and stop on the same exact container ID. Both
+// tolerate a lost response. Reconnect once within the caller's budget so a
+// transient Engine failure does not trigger removal of a healthy Peer.
+func (d *dockerRuntime) peerRequest(req *http.Request, readLimit int64) (int, []byte, error) {
+	ctx := req.Context()
+	for attempt := 0; ; attempt++ {
+		var status int
+		var data []byte
+		resp, err := d.waitClient.Do(req)
+		if err == nil {
+			status = resp.StatusCode
+			if readLimit > 0 {
+				data, err = io.ReadAll(io.LimitReader(resp.Body, readLimit))
+			}
+			_ = resp.Body.Close()
+		}
+		transportFailure := err != nil && (status == 0 || status == http.StatusOK) && !errors.Is(err, os.ErrPermission)
+		daemonFailure := status == http.StatusInternalServerError || status == http.StatusBadGateway ||
+			status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+		if attempt != 0 || (!transportFailure && !daemonFailure) {
+			return status, data, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+			req = req.Clone(ctx)
+		}
+	}
 }
 
 func (d *dockerRuntime) remove(ctx context.Context, id string) error {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -85,6 +86,79 @@ func TestReadinessTimeoutDoesNotCreatePublication(t *testing.T) {
 		if event := <-server.telemetry.events; event.Type == "publish" {
 			t.Fatal("timeout emitted publish event")
 		}
+	}
+}
+
+type readinessJoinBarrier struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *readinessJoinBarrier) Trace(event *pubsubpb.TraceEvent) {
+	if event.GetType() == pubsubpb.TraceEvent_JOIN {
+		close(g.entered)
+		<-g.release
+	}
+}
+
+func TestTopicPeerChecksRespectDeadlineWhileRouterIsBusy(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	gate := &readinessJoinBarrier{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(gate.release)
+	h := newConfigTestHost(t)
+	ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithEventTracer(gate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic, err := ps.Join("topic-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := make(chan error, 1)
+	go func() {
+		_, err := topic.Subscribe()
+		joined <- err
+	}()
+	select {
+	case <-gate.entered:
+	case err := <-joined:
+		t.Fatalf("subscription bypassed the join callback: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("router never reached the join callback")
+	}
+
+	one := 1
+	config := model.NodeConfig{GossipSub: model.GossipSubConfig{Topics: []string{"topic-a"}}}.WithDefaults()
+	config.GossipSub.Publish = &model.PubSubPublishConfig{ReadinessMinPeers: &one, ReadinessTimeout: "20ms"}
+	s := &Server{
+		host: h, pubsub: ps, topics: map[string]*pubsub.Topic{"topic-a": topic},
+		config:    model.PeerProcessConfig{NodeConfig: config},
+		telemetry: newTelemetry(model.Node{}, "", "", nil),
+	}
+	for _, test := range []struct {
+		name  string
+		wait  time.Duration
+		check func(context.Context) error
+	}{
+		{"readiness", 5 * time.Second, func(ctx context.Context) error { return s.waitPublishReady(ctx, "topic-a") }},
+		{"status", 20 * time.Millisecond, func(ctx context.Context) error { return s.reportStatus(ctx, model.NodeReady, "") }},
+		{"discovery", 20 * time.Millisecond, func(ctx context.Context) error { s.connectDiscoveryRound(ctx); return ctx.Err() }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkCtx, stop := context.WithTimeout(ctx, test.wait)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- test.check(checkCtx) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("missing deadline: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("peer count outlived its deadline while routing was busy")
+			}
+		})
 	}
 }
 

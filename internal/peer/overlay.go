@@ -8,6 +8,17 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
+// A score inspection already formats the peers it observes. Reuse those
+// immutable strings without retaining any additional IDs across reports.
+type peerIDStrings map[peer.ID]string
+
+func (ids peerIDStrings) lookup(id peer.ID) string {
+	if text, ok := ids[id]; ok {
+		return text
+	}
+	return id.String()
+}
+
 // meshTracker follows synchronous router decisions rather than the lossy event
 // queue. In go-libp2p-pubsub, accepted inbound GRAFTs, heartbeat adjustments and
 // Join's fanout promotion all call Graft; RemovePeer deletes a peer from every
@@ -67,7 +78,7 @@ func (m *meshTracker) leave(topic string) {
 	delete(m.topics, topic)
 }
 
-func (m *meshTracker) snapshot() (map[string][]string, time.Time) {
+func (m *meshTracker) snapshot(known peerIDStrings) (map[string][]string, time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	topics := make(map[string][]string, len(m.topics))
@@ -75,7 +86,7 @@ func (m *meshTracker) snapshot() (map[string][]string, time.Time) {
 		for topic, peers := range m.topics {
 			ids := make([]string, 0, len(peers))
 			for id := range peers {
-				ids = append(ids, id.String())
+				ids = append(ids, known.lookup(id))
 			}
 			sort.Strings(ids)
 			topics[topic] = ids
@@ -93,14 +104,16 @@ func (m *meshTracker) snapshot() (map[string][]string, time.Time) {
 	return topics, observedAt
 }
 
-func (s *Server) overlaySnapshot() ([]string, map[string][]string, time.Time) {
+func (s *Server) overlaySnapshot(known peerIDStrings) ([]string, map[string][]string, time.Time) {
 	routing := make([]string, 0)
 	if s.dht != nil {
-		for _, id := range s.dht.RoutingTable().ListPeers() {
-			routing = append(routing, id.String())
+		peers := s.dht.RoutingTable().ListPeers()
+		routing = make([]string, 0, len(peers))
+		for _, id := range peers {
+			routing = append(routing, known.lookup(id))
 		}
 		sort.Strings(routing)
 	}
-	mesh, observedAt := s.mesh.snapshot()
+	mesh, observedAt := s.mesh.snapshot(known)
 	return routing, mesh, observedAt
 }

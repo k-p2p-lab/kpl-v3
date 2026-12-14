@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
@@ -118,39 +118,57 @@ func (spool *telemetrySpool) marshalPrefix(agentID string) ([]byte, int, error) 
 	if count == 0 {
 		return nil, 0, nil
 	}
-	data := make([]byte, 0, len(header)+size+count+2)
-	data = append(data, header...)
-	var f *os.File
-	var segment *telemetrySegment
-	defer func() {
-		if f != nil {
-			_ = f.Close()
+	// One separator per record. Replace the final separator with the
+	// closing bracket so reads can go directly into the outgoing body.
+	data := make([]byte, len(header)+size+count+1)
+	copy(data, header)
+	start := len(header)
+	for records := spool.records[:count]; len(records) > 0; {
+		end, n := start, 0
+		for n < len(records) && records[n].segment == records[0].segment {
+			end += records[n].size + 1
+			n++
 		}
-	}()
-	for i, record := range spool.records[:count] {
-		if record.segment != segment {
-			if f != nil {
-				_ = f.Close()
-			}
-			f, err = os.Open(filepath.Join(spool.directory, record.segment.name))
-			if err != nil {
-				return nil, 0, err
-			}
-			segment = record.segment
-		}
-		if i > 0 {
-			data = append(data, ',')
-		}
-		start := len(data)
-		data = data[:start+record.size]
-		if _, err := io.ReadFull(io.NewSectionReader(f, record.offset, int64(record.size)), data[start:]); err != nil {
+		if err := spool.readWindowSegment(data[start:end], records[:n]); err != nil {
 			return nil, 0, err
 		}
-		if !json.Valid(data[start:]) {
-			return nil, 0, fmt.Errorf("invalid telemetry JSON in %s", record.segment.name)
+		start, records = end, records[n:]
+	}
+	data[start-1], data[start] = ']', '}'
+	return data, count, nil
+}
+
+// JSONL records are contiguous even when a window starts after a partial
+// acknowledgement. Legacy arrays may have arbitrary intervening whitespace.
+func (spool *telemetrySpool) readWindowSegment(dst []byte, records []telemetryRecord) error {
+	name := records[0].segment.name
+	f, err := os.Open(filepath.Join(spool.directory, name))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	lines := strings.HasSuffix(name, ".jsonl")
+	if lines {
+		if _, err := f.ReadAt(dst, records[0].offset); err != nil {
+			return err
 		}
 	}
-	return append(data, ']', '}'), count, nil
+	for _, record := range records {
+		event := dst[:record.size]
+		if lines {
+			if dst[record.size] != '\n' {
+				return fmt.Errorf("invalid telemetry line boundary in %s", name)
+			}
+		} else if _, err := f.ReadAt(event, record.offset); err != nil {
+			return err
+		}
+		if !json.Valid(event) {
+			return fmt.Errorf("invalid telemetry JSON in %s", name)
+		}
+		dst[record.size] = ','
+		dst = dst[record.size+1:]
+	}
+	return nil
 }
 
 const telemetryAdmissionWaiters = 64

@@ -331,7 +331,8 @@ func (s *Server) recoverPeerIntent(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.queueTermination(model.TraceEvent{EventID: intent.TerminationID, AgentID: intent.AgentID, RunID: intent.RunID, NodeID: intent.NodeID, Type: "measurement_terminated", Timestamp: intent.TerminatedAt}); err != nil {
+	event := peerTerminationEvent(intent.TerminationID, intent.AgentID, node, intent.TerminatedAt)
+	if err := s.queueTermination(event); err != nil {
 		return err
 	}
 	if err := os.Remove(path); err != nil {

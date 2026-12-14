@@ -91,9 +91,21 @@ func (s *Server) runDockerProcess(ctx context.Context, proc *process, config []b
 		s.syncRunWorkerNode(proc)
 	}
 	err = s.docker.wait(ctx, id)
-	// Killing the Docker CLI does not kill the container. Always ask the daemon
-	// to remove this exact container using an independent cleanup context.
+	// A canceled or failed wait can leave the Peer running. Give it time
+	// to flush before removal. Keep the original cleanup budget and retain
+	// the slot until rm succeeds, even if the Engine cannot confirm exit.
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), containerCleanupTimeout)
+	if err != nil && !errors.Is(err, errPeerContainerExit) {
+		stopErr := s.docker.stopPeer(cleanupCtx, id)
+		if errors.Is(stopErr, errPeerContainerExit) {
+			err = stopErr
+		} else if stopErr != nil {
+			s.mu.Lock()
+			setProcessMetadata(proc, peerShutdownUnconfirmed, "true")
+			s.mu.Unlock()
+			s.logger.Warn("peer shutdown unconfirmed before forced removal", "node", node.ID, "container", id, "error", stopErr)
+		}
+	}
 	cleanupErr := s.docker.remove(cleanupCtx, id)
 	cleanupCancel()
 	if cleanupErr != nil {

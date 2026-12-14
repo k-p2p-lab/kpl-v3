@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -164,7 +165,18 @@ func fakeDocker(t *testing.T, settings map[string]string) (*dockerRuntime, strin
 		}
 		return command
 	}
+	// This fixture shares one synthetic ID across admissions. Each stop
+	// makes one subsequent wait return the confirmed exit status.
+	var mu sync.Mutex
+	stopped := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/containers/"+fakeContainerID+"/stop" {
+			mu.Lock()
+			stopped++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method != "POST" || r.URL.Path != "/containers/"+fakeContainerID+"/wait" || r.URL.Query().Get("condition") != "not-running" {
 			t.Errorf("unexpected wait request: %s %s", r.Method, r.URL)
 			w.WriteHeader(400)
@@ -180,8 +192,14 @@ func fakeDocker(t *testing.T, settings map[string]string) (*dockerRuntime, strin
 		_, _ = f.Write(append(data, '\n'))
 		_ = f.Close()
 		if settings["HANG"] == "wait" {
-			<-r.Context().Done()
-			return
+			mu.Lock()
+			if stopped == 0 {
+				mu.Unlock()
+				<-r.Context().Done()
+				return
+			}
+			stopped--
+			mu.Unlock()
 		}
 		if settings["DELAY"] == "wait" {
 			ms, _ := strconv.Atoi(settings["DELAY_MS"])

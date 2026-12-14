@@ -58,7 +58,7 @@ func controlIDDetails(groups map[string][][]byte) map[string]any {
 }
 
 func (t *gossipTracer) prepareRPCTrace(trace *model.TraceEvent, direction string, meta *pubsubpb.TraceEvent_RPCMeta) {
-	trace.Fields = maps.Clone(trace.Fields)
+	// Each callback starts with its own fields map.
 	if trace.Fields == nil {
 		trace.Fields = map[string]any{}
 	}
@@ -74,7 +74,11 @@ func (t *gossipTracer) prepareRPCTrace(trace *model.TraceEvent, direction string
 	}
 	record := *trace
 	record.Type = "rpc_metadata"
-	record.Fields = maps.Clone(trace.Fields)
+	// Keep message and subscription details out of subsequent control events.
+	if meta.GetControl() != nil {
+		record.Fields = make(map[string]any, len(trace.Fields)+6)
+		maps.Copy(record.Fields, trace.Fields)
+	}
 	budget := rpcDetailBudget{}
 	messages := []map[string]any{}
 	for _, message := range meta.GetMessages() {

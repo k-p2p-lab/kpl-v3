@@ -90,8 +90,8 @@ func TestActualMeshApplicationScoreWithOmittedSelectiveGroups(t *testing.T) {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		firstMesh, _ := first.mesh.snapshot()
-		secondMesh, _ := second.mesh.snapshot()
+		firstMesh, _ := first.mesh.snapshot(nil)
+		secondMesh, _ := second.mesh.snapshot(nil)
 		first.scoreMu.RLock()
 		firstScore, firstObserved := first.peerScores[secondHost.ID().String()]
 		first.scoreMu.RUnlock()

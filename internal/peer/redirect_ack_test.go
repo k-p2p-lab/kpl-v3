@@ -34,7 +34,8 @@ func TestAgentRedirectNeverAcknowledgesPeerTelemetry(t *testing.T) {
 			node := model.Node{ID: "peer", RunID: "run", AgentID: "agent"}
 			telemetry := newTelemetry(node, api.URL, "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 			events := []model.TraceEvent{{EventID: "must-deliver", RunID: "run", NodeID: "peer"}}
-			if count, err := telemetry.flush(context.Background(), events); err == nil || count != 0 || logins.Load() != 0 {
+			var pending telemetryRequest
+			if count, err := telemetry.flush(context.Background(), events, &pending); err == nil || count != 0 || logins.Load() != 0 {
 				t.Fatalf("redirect/login acknowledged source events: count=%d logins=%d err=%v", count, logins.Load(), err)
 			}
 			if err := telemetry.reportNode(context.Background(), node); err == nil {
@@ -44,7 +45,7 @@ func TestAgentRedirectNeverAcknowledgesPeerTelemetry(t *testing.T) {
 				t.Fatal("changed shared clock/telemetry client")
 			}
 			direct.Store(true)
-			if count, err := telemetry.flush(context.Background(), events); err != nil || count != 1 {
+			if count, err := telemetry.flush(context.Background(), events, &pending); err != nil || count != 1 {
 				t.Fatalf("retained source event could not be delivered: count=%d err=%v", count, err)
 			}
 		})

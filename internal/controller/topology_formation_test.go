@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,80 @@ func topologyTestCommand(t *testing.T, r *http.Request) (string, model.TopologyR
 	}
 	slices.Sort(response.Neighbors)
 	return nodeID, request, response
+}
+
+func TestWorkerTopologyJournalPreservesSeedsAndMetricFields(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir(), RunWorkers: true}, nil)
+	broker := &runWorkerBroker{server: s, runID: "run"}
+	seed := int64(9007199254740993)
+	p := 0.5
+	config := model.TopologyConfig{Model: "er", P: &p, Seed: &seed}
+	events := []model.TraceEvent{
+		{RunID: "run", Type: "topology_generated", Fields: map[string]any{"seed": seed, "config": config}},
+		{RunID: "run", Type: "send_ihave", Fields: map[string]any{"controlEntries": 2, "messageIdCount": 8}},
+	}
+	data, err := json.Marshal(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := broker.dispatch(context.Background(), "append", data); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(filepath.Join(s.config.DataDir, currentRunsDirectory, "run", "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	var saved struct {
+		Fields struct {
+			Seed   int64
+			Config model.TopologyConfig
+		}
+	}
+	if err := json.NewDecoder(file).Decode(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Fields.Seed != seed || saved.Fields.Config.Seed == nil || *saved.Fields.Config.Seed != seed {
+		t.Fatalf("journal changed topology seeds: %+v", saved.Fields)
+	}
+	// Exercise numeric consumers with the broker's values and with those
+	// decoded from the committed journal as on worker replay.
+	for _, source := range [][]model.TraceEvent{s.state.recentEvents(), readJournalEvents(t, s.config.DataDir, "run")} {
+		accumulator := newRunMetricAccumulator()
+		for _, event := range source {
+			accumulator.observe(event)
+		}
+		control := accumulator.summarizeGossipSubControl()
+		if len(control) != 1 || control[0].Entries != 2 || control[0].MessageIDs != 8 {
+			t.Fatalf("control metrics after worker append: %+v", control)
+		}
+	}
+}
+
+func TestTopologyPlanDeadlineWhileJournalIsBusy(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir(), RunWorkers: true}, nil)
+	phase := scenario.Phase{Topic: "topic", Topology: &model.TopologyConfig{Model: "er"}}
+	s.state.persistMu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.recordTopologyPlan(ctx, "run", phase, 1, "plan", 0, []model.Node{{ID: "one"}}, []model.TopologyRequest{{}}, nil)
+	}()
+	select {
+	case err := <-done:
+		s.state.persistMu.Unlock()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("plan journal wait: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		s.state.persistMu.Unlock()
+		<-done
+		t.Fatal("plan remained blocked on the journal after its deadline")
+	}
+	if _, err := os.Stat(filepath.Join(s.config.DataDir, currentRunsDirectory, "run", "events.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled plan wrote a journal: %v", err)
+	}
 }
 
 func TestTopologyFormationER500PreparesEntireDomainBeforeApplying(t *testing.T) {
@@ -258,6 +333,12 @@ func TestTopologyFormationCancellationStopsPrepare(t *testing.T) {
 		if !strings.Contains(err.Error(), "apply was not started") {
 			t.Fatalf("cancelled preparation incorrectly described mesh application: %v", err)
 		}
+		for _, event := range s.state.recentEvents() {
+			if event.Type == "topology_stage" && event.Fields["stage"] == "prepare" && event.Fields["error"] != nil {
+				return
+			}
+		}
+		t.Fatal("canceled prepare did not retain its stage diagnostic")
 	case <-time.After(3 * time.Second):
 		t.Fatal("cancellation retained topology workers")
 	}
@@ -316,10 +397,21 @@ func TestTopologyFormationRejectsApplyFailureAndChangedIncarnation(t *testing.T)
 			} else if !strings.Contains(err.Error(), "applied meshes remain frozen and unacknowledged requests may have applied") {
 				t.Fatalf("apply failure omitted possible partial application: %v", err)
 			}
+			wantStage := "apply"
+			if failure == "generation-change" {
+				wantStage = "prepare"
+			}
+			found := false
 			for _, event := range server.state.recentEvents() {
-				if event.Type == "topology_stage" && event.Fields["stage"] == "apply" && event.Fields["error"] == nil {
-					t.Fatal("a failed application was persisted as successful")
+				if event.Type == "topology_stage" && event.Fields["stage"] == wantStage {
+					if event.Fields["error"] == nil {
+						t.Fatalf("failed %s stage was persisted as successful", wantStage)
+					}
+					found = true
 				}
+			}
+			if !found {
+				t.Fatalf("failed %s stage has no journal diagnostic", wantStage)
 			}
 		})
 	}

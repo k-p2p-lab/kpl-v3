@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -84,6 +85,11 @@ type peerScore struct {
 	inspectEx     ExtendedPeerScoreInspectFn
 	inspectTimed  TimedPeerScoreInspectFn
 	inspectPeriod time.Duration
+
+	// The producer holds one reference until it dispatches the final sample.
+	// Each asynchronous timed callback holds another until it returns.
+	inspectPending atomic.Int64
+	inspectDone    chan struct{}
 }
 
 var _ RawTracer = (*peerScore)(nil)
@@ -169,6 +175,9 @@ func WithPeerScoreInspect(inspect interface{}, period time.Duration) Option {
 		if gs.score.inspect != nil || gs.score.inspectEx != nil || gs.score.inspectTimed != nil {
 			return fmt.Errorf("duplicate peer score inspector")
 		}
+		if period <= 0 {
+			return fmt.Errorf("peer score inspection period must be positive")
+		}
 
 		switch i := inspect.(type) {
 		case PeerScoreInspectFn:
@@ -178,7 +187,7 @@ func WithPeerScoreInspect(inspect interface{}, period time.Duration) Option {
 		case TimedPeerScoreInspectFn:
 			gs.score.inspectTimed = i
 		default:
-			return fmt.Errorf("unknown peer score insector type: %v", inspect)
+			return fmt.Errorf("unknown peer score inspector type: %T", inspect)
 		}
 
 		gs.score.inspectPeriod = period
@@ -256,7 +265,31 @@ func (ps *peerScore) Start(gs *GossipSubRouter) {
 
 	ps.idGen = gs.p.idGen
 	ps.host = gs.p.host
+	if ps.inspectTimed != nil {
+		ps.inspectDone = make(chan struct{})
+		ps.inspectPending.Add(1)
+	}
 	go ps.background(gs.p.ctx)
+}
+
+// WaitForTimedScoreInspections waits for all TimedPeerScoreInspectFn callbacks,
+// including the exit sample, after PubSub cancellation. Other inspectors retain
+// their original asynchronous lifetime. Canceling ctx only stops this wait.
+func (p *PubSub) WaitForTimedScoreInspections(ctx context.Context) error {
+	gs, ok := p.rt.(*GossipSubRouter)
+	if !ok || gs.score == nil || gs.score.inspectDone == nil {
+		return nil
+	}
+	if p.ctx.Err() == nil {
+		return fmt.Errorf("cancel PubSub before draining timed score inspections")
+	}
+	return waitForTraceCompletion(ctx, gs.score.inspectDone)
+}
+
+func (ps *peerScore) finishInspection() {
+	if ps.inspectPending.Add(-1) == 0 && ps.inspectDone != nil {
+		close(ps.inspectDone)
+	}
 }
 
 func (ps *peerScore) Score(p peer.ID) float64 {
@@ -414,6 +447,9 @@ func (ps *peerScore) AddPenalty(p peer.ID, count int) {
 
 // periodic maintenance
 func (ps *peerScore) background(ctx context.Context) {
+	if ps.inspectDone != nil {
+		defer ps.finishInspection()
+	}
 	refreshScores := time.NewTicker(ps.params.DecayInterval)
 	defer refreshScores.Stop()
 
@@ -509,7 +545,11 @@ func (ps *peerScore) inspectScoresExtended() {
 	ps.Unlock()
 
 	if ps.inspectTimed != nil {
-		go ps.inspectTimed(sampledAt, scores)
+		ps.inspectPending.Add(1)
+		go func() {
+			defer ps.finishInspection()
+			ps.inspectTimed(sampledAt, scores)
+		}()
 	} else {
 		go ps.inspectEx(scores)
 	}

@@ -70,15 +70,42 @@ type researchAnalysis struct {
 	EligiblePopulation  int                          `json:"eligiblePopulation"`
 }
 
+type researchClock uint8
+
+const (
+	clockUnmarked researchClock = iota
+	clockControllerOffset
+	clockUnrecognized
+)
+
+func researchClockOf(event model.TraceEvent) researchClock {
+	switch event.Fields["clockBasis"] {
+	case nil, "":
+		return clockUnmarked
+	case "controller-offset-v1":
+		return clockControllerOffset
+	default:
+		return clockUnrecognized
+	}
+}
+
 type deliveryResearch struct {
 	peer, from, wireID string
-	synchronized       bool
+	clock              researchClock
 }
 type researchPublication struct {
-	at           time.Time
-	agent        string
-	synchronized bool
+	at    time.Time
+	agent string
+	clock researchClock
 }
+
+func (p researchPublication) comparableClock(clock researchClock, agent string) bool {
+	// An offset is applied per Peer. Sharing a host alone cannot reconcile
+	// a corrected timestamp with a Peer that has not yet sampled the clock.
+	return p.clock == clock && (clock == clockControllerOffset ||
+		clock == clockUnmarked && p.agent != "" && p.agent == agent)
+}
+
 type duplicateResearchKey struct {
 	at   int64
 	node string
@@ -135,9 +162,8 @@ func (a *researchAccumulator) observe(e model.TraceEvent) {
 	}
 	switch e.Type {
 	case "publish":
-		basis, _ := e.Fields["clockBasis"].(string)
 		if _, ok := a.publications[key]; !ok {
-			a.publications[key] = researchPublication{e.Timestamp, e.AgentID, basis == "controller-offset-v1"}
+			a.publications[key] = researchPublication{e.Timestamp, e.AgentID, researchClockOf(e)}
 		}
 	case "measurement_start":
 		if topics, ok := targetNodeIDs(e.Fields["subscribedTopics"]); ok && e.NodeID != "" && !e.Timestamp.IsZero() {

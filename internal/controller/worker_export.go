@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 	"github.com/k-p2p-lab/kpl-v3/internal/workerproc"
@@ -91,8 +92,10 @@ func (s *Server) exportMetricsWithWorker(ctx context.Context, snapshot *resultSn
 	snapshot.releaseArchiveReader()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s.cancelMu.Lock()
-	if s.shuttingDown || ctx.Err() != nil {
+	if err := contextlock.Lock(ctx, &s.cancelMu); err != nil {
+		return model.Metrics{}, err
+	}
+	if s.queueStoppingLocked() {
 		s.cancelMu.Unlock()
 		return model.Metrics{}, context.Canceled
 	}

@@ -104,7 +104,7 @@ func TestAcknowledgedControllerRequestIgnoresResponseDrainFailure(t *testing.T) 
 		client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			body, writer := io.Pipe()
 			_ = writer.CloseWithError(io.ErrUnexpectedEOF)
-			return &http.Response{StatusCode: http.StatusOK, Body: body, Header: make(http.Header)}, nil
+			return &http.Response{StatusCode: http.StatusNoContent, Body: body, Header: make(http.Header)}, nil
 		})},
 	}
 	if err := s.postJSON(context.Background(), "/api/v1/events/batch", model.EventBatch{}, nil); err != nil {

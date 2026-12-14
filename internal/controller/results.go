@@ -121,6 +121,7 @@ type resultSnapshot struct {
 	acquireArchiveRead func(context.Context) (func(), error)
 	metricsCache       *snapshotMetricsCache
 	files              []resultFile
+	journalNeedsLF     bool
 	exportedAt         time.Time
 	active             bool
 	result             savedResult
@@ -811,7 +812,13 @@ func (s *Server) hasPreparedResultArchive(id string) bool {
 }
 
 func (s *Server) readSavedResult(runs *os.Root, id string) (savedResult, error) {
-	s.state.persistMu.Lock()
+	return s.readSavedResultContext(context.Background(), runs, id)
+}
+
+func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id string) (savedResult, error) {
+	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+		return savedResult{}, err
+	}
 	deleted, err := s.state.resultDeletedLocked(id)
 	if err != nil || deleted {
 		s.state.persistMu.Unlock()
@@ -875,14 +882,24 @@ func (s *Server) captureResultFiles(id string, download bool) (*resultSnapshot, 
 	return s.captureResultFilesContext(context.Background(), id, download)
 }
 func (s *Server) captureResultFilesContext(ctx context.Context, id string, download bool) (*resultSnapshot, error) {
-	return s.captureResultFilesWithOptions(ctx, id, download, false)
+	return s.captureResultFilesWithOptions(ctx, id, download, captureAllResultFiles)
 }
 
 func (s *Server) captureRemoteAnalysisResultFilesContext(ctx context.Context, id string) (*resultSnapshot, error) {
-	return s.captureResultFilesWithOptions(ctx, id, false, true)
+	return s.captureResultFilesWithOptions(ctx, id, false, captureAnalysisFiles)
 }
 
-func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, download, remoteAnalysis bool) (*resultSnapshot, error) {
+type resultCaptureMode uint8
+
+const (
+	captureAllResultFiles resultCaptureMode = iota
+	captureAnalysisFiles
+	captureJournalFiles
+)
+
+func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, download bool, mode resultCaptureMode) (*resultSnapshot, error) {
+	remoteAnalysis := mode == captureAnalysisFiles
+	journalOnly := mode == captureJournalFiles
 	if !validResultID(id) {
 		return nil, errResultNotFound
 	}
@@ -939,6 +956,11 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 			}
 		}
 		for _, name := range resultSourceFiles {
+			// An Agent can deliver events before the experiment metadata
+			// exists. Index recovery needs only the pinned journal.
+			if journalOnly && name != "events.jsonl" {
+				continue
+			}
 			if remoteAnalysis && name == resultNoteFile {
 				continue
 			}
@@ -951,7 +973,11 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 			}
 			snapshot.files = append(snapshot.files, file)
 		}
-		revision = sourceRevisionFor(sourceRevisionOf(snapshot.files), manifest)
+		if journalOnly {
+			revision = eventRevisionOf(snapshot.files)
+		} else {
+			revision = sourceRevisionFor(sourceRevisionOf(snapshot.files), manifest)
+		}
 		snapshot.active = s.resultActive(id)
 		snapshot.exportedAt = time.Now().UTC()
 		if download {
@@ -1004,9 +1030,12 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 			}
 		}
 	}
-	result, err := readResultMetadata(snapshot.files[1], id, snapshot.active)
-	if err == nil {
-		err = s.applyBatchExtension(&result)
+	result := savedResult{ID: id}
+	if !journalOnly {
+		result, err = readResultMetadata(snapshot.files[1], id, snapshot.active)
+		if err == nil {
+			err = s.applyBatchExtension(&result)
+		}
 	}
 	if err == nil && remoteAnalysis && (snapshot.active || result.State == "running" || result.State == "queued" || result.TelemetryPending) {
 		err = errResultBusy
@@ -1026,6 +1055,11 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 			if _, err = file.reader().ReadAt(probe[:], file.size-1); err != nil {
 				break
 			}
+			// Index recovery can reuse this probe even when the last byte
+			// is in a sealed archive segment. No NAS I/O under persistMu.
+			if file.name == "events.jsonl" {
+				snapshot.journalNeedsLF = probe[0] != '\n'
+			}
 		}
 	}
 	if err != nil {
@@ -1035,7 +1069,7 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 	result.SourceRevision = revision
 	snapshot.result = result
 	snapshot.storedState = result.storedState
-	if s.config.RunWorkers {
+	if s.config.RunWorkers && !journalOnly {
 		snapshot.metricsCache = &snapshotMetricsCache{boundary: func() time.Time { return snapshot.exportedAt }, calculate: func(callCtx context.Context) (model.Metrics, error) {
 			return s.exportMetricsWithWorker(callCtx, snapshot)
 		}}

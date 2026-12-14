@@ -281,12 +281,17 @@ func (s *Server) importArchivedRuns(ctx context.Context) error {
 		legacy := errors.Is(manifestErr, os.ErrNotExist)
 		small := map[string][]byte{}
 		for _, name := range []string{"experiment.json", "scenario.yaml", resultNoteFile, analysisJobFile} {
-			file, readErr := openResultFile(remote, name)
-			if errors.Is(readErr, os.ErrNotExist) {
+			stored, declared := manifest.Files[name]
+			object := name
+			if declared {
+				object = stored.Object
+			}
+			file, readErr := openResultFile(remote, object)
+			if !declared && errors.Is(readErr, os.ErrNotExist) {
 				continue
 			}
 			if readErr != nil {
-				err = readErr
+				err = fmt.Errorf("read archive %s: %w", name, readErr)
 				break
 			}
 			if file.size > resultMetadataLimit {
@@ -300,6 +305,19 @@ func (s *Server) importArchivedRuns(ctx context.Context) error {
 			if readErr != nil {
 				err = readErr
 				break
+			}
+			// A partial restore can contain an earlier, still-valid JSON file.
+			// Only index the bytes committed by the archived manifest.
+			if declared && int64(len(small[name])) != stored.Size {
+				err = fmt.Errorf("archive %s size mismatch", name)
+				break
+			}
+			if declared && stored.SHA256 != "" {
+				digest := sha256.Sum256(small[name])
+				if hex.EncodeToString(digest[:]) != stored.SHA256 {
+					err = fmt.Errorf("archive %s checksum mismatch", name)
+					break
+				}
 			}
 			s.archiveProgress()
 		}
@@ -417,7 +435,9 @@ func (s *Server) importArchivedRuns(ctx context.Context) error {
 					}
 					if bytesEqual(current, data) {
 						stored := manifest.Files[name]
-						stored.Object = name
+						if stored.Object == "" {
+							stored.Object = name
+						}
 						stored.Size = file.size
 						stored.ModifiedAt = file.info.ModTime().UnixNano()
 						digest := sha256.Sum256(current)

@@ -193,7 +193,11 @@ func (w *sessionWindowAccumulator) observe(event model.TraceEvent) {
 	encoding, _ := event.Fields["payloadEncoding"].(string)
 	available, _ := event.Fields["latencyAvailable"].(bool)
 	clockSynchronized, _ := event.Fields["latencyClockSynchronized"].(bool)
-	latencyUncertaintyMS, _ := numericEventField(event.Fields, "latencyUncertaintyMs")
+	latencyUncertaintyMS, hasBound := numericEventField(event.Fields, "latencyUncertaintyMs")
+	if clockSynchronized && !hasBound {
+		// Missing or malformed metadata cannot establish zero uncertainty.
+		latencyUncertaintyMS = -1
+	}
 	receipts.deliveries = append(receipts.deliveries, windowDelivery{proof: proof, value: deliveryMetric{
 		timestamp: event.Timestamp, agentID: event.AgentID, latencyMS: event.LatencyMS,
 		latencyAvailable: encoding == "envelope" && available, clockSynchronized: clockSynchronized,
@@ -451,6 +455,17 @@ type windowReceiptResult struct {
 	duplicates int
 }
 
+// Peers report integer nanoseconds as fractional milliseconds. Restore the
+// original precision before adding or subtracting the uncertainty, so a bound
+// equal to the deadline stays inclusive (e.g. 0.1 ms + 0.2 ms = 0.3 ms).
+func receiptDuration(ms float64) (time.Duration, bool) {
+	ns := math.Round(ms * float64(time.Millisecond))
+	if math.IsNaN(ns) || ns < math.MinInt64 || ns >= 1<<63 {
+		return 0, false
+	}
+	return time.Duration(ns), true
+}
+
 func inspectWindowReceipts(receipts *windowReceipts, publication windowPublication, evaluated *evaluatedSession) windowReceiptResult {
 	var result windowReceiptResult
 	if receipts == nil {
@@ -460,9 +475,7 @@ func inspectWindowReceipts(receipts *windowReceipts, publication windowPublicati
 	for i := range receipts.deliveries {
 		delivery := &receipts.deliveries[i]
 		at, value := delivery.proof.at, delivery.value
-		clockBounded := value.clockSynchronized && value.latencyAvailable && value.latencyUncertaintyMS >= 0 &&
-			!math.IsNaN(value.latencyMS) && !math.IsInf(value.latencyMS, 0) &&
-			!math.IsNaN(value.latencyUncertaintyMS) && !math.IsInf(value.latencyUncertaintyMS, 0)
+		clockBounded := value.clockSynchronized && value.latencyAvailable
 		if (!clockBounded && at.Before(publication.at)) || at.Before(session.start.at) || delivery.proof.sequence < session.start.sequence ||
 			(evaluated.end != nil && at.After(*evaluated.end)) ||
 			(session.stop != nil && (at.After(session.stop.at) || delivery.proof.sequence > session.stop.sequence)) {
@@ -470,15 +483,16 @@ func inspectWindowReceipts(receipts *windowReceipts, publication windowPublicati
 			continue
 		}
 		if clockBounded {
-			upper := value.latencyMS + value.latencyUncertaintyMS
-			lower := value.latencyMS - value.latencyUncertaintyMS
-			windowMS := float64(publication.deadline.Sub(publication.at)) / float64(time.Millisecond)
-			if upper < 0 {
+			latency, validLatency := receiptDuration(value.latencyMS)
+			uncertainty, validBound := receiptDuration(value.latencyUncertaintyMS)
+			if !validLatency || !validBound || value.latencyUncertaintyMS < 0 || latency < -uncertainty {
 				result.invalid = true
 				continue
 			}
-			if upper > windowMS {
-				if lower > windowMS {
+			// Compare by subtraction to avoid overflow at the duration limits.
+			window := publication.deadline.Sub(publication.at)
+			if latency > window-uncertainty {
+				if latency > window && latency-window > uncertainty {
 					result.late = true
 				} else {
 					result.invalid = true

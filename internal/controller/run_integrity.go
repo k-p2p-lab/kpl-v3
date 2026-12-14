@@ -325,7 +325,7 @@ func parseRunDrainPending(data []byte) *agentRunDrainPendingError {
 const runDrainConcurrency = 4
 const runDrainRetryDelay = time.Second
 
-func (s *Server) drainAgentTelemetry(ctx context.Context, id string, agent model.Agent) error {
+func (s *Server) drainAgentTelemetry(ctx context.Context, id string, agent model.Agent, cleanupOnly bool) error {
 	var lastPending *agentRunDrainPendingError
 	for {
 		if err := ctx.Err(); err != nil {
@@ -342,6 +342,9 @@ func (s *Server) drainAgentTelemetry(ctx context.Context, id string, agent model
 			continue
 		}
 		path := "/api/v1/runs/" + url.PathEscape(id) + "/drain?timeout=" + url.QueryEscape(wait.String())
+		if cleanupOnly {
+			path += "&cleanupOnly=true"
+		}
 		err := s.callAgent(ctx, agent.URL, http.MethodPost, path, nil, nil)
 		if err == nil {
 			if agent.RunProcesses {
@@ -389,6 +392,10 @@ func (s *Server) drainRunTelemetry(ctx context.Context, id string) error {
 	if s.worker != nil {
 		return s.worker.command(ctx, "drain", nil)
 	}
+	return s.drainRunAgents(ctx, id, false)
+}
+
+func (s *Server) drainRunAgents(ctx context.Context, id string, cleanupOnly bool) error {
 	if _, bounded := ctx.Deadline(); !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 3*time.Minute)
@@ -419,7 +426,7 @@ func (s *Server) drainRunTelemetry(ctx context.Context, id string) error {
 			defer workers.Done()
 			for index := range jobs {
 				agent := capable[index]
-				if err := s.drainAgentTelemetry(ctx, id, agent); err != nil {
+				if err := s.drainAgentTelemetry(ctx, id, agent, cleanupOnly); err != nil {
 					errorsByAgent[index] = fmt.Errorf("collect final logs from Agent %s: %w", agent.ID, err)
 				}
 			}
@@ -472,6 +479,18 @@ func (s *Server) flushRunSources(id string) error {
 	}
 	return syncRunDirectory(root)
 }
+
+func applyRunIntegrityError(run *model.Experiment) {
+	if run.IntegrityError == "" {
+		return
+	}
+	run.DataState = "incomplete"
+	if run.State == "completed" {
+		run.State = "failed"
+		run.Error = run.IntegrityError
+	}
+}
+
 func (s *state) recordRunWriteError(id string, err error) {
 	if err == nil {
 		return
@@ -485,11 +504,7 @@ func (s *state) recordRunWriteError(id string, err error) {
 	if run.IntegrityError == "" {
 		run.IntegrityError = "Result recording failed: " + err.Error()
 	}
-	run.DataState = "incomplete"
-	if run.State == "completed" {
-		run.State = "failed"
-		run.Error = run.IntegrityError
-	}
+	applyRunIntegrityError(&run)
 	s.experiments[id] = run
 	if s.failedRunWrites == nil {
 		s.failedRunWrites = map[string]bool{}

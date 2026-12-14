@@ -12,7 +12,7 @@ import (
 func TestAttackEventsPreserveClockQuality(t *testing.T) {
 	for _, mode := range []string{"synchronized", "expired", "unsynchronized"} {
 		t.Run(mode, func(t *testing.T) {
-			tel := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan model.TraceEvent, 16)}
+			tel := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan *model.TraceEvent, 16)}
 			offset := time.Duration(0)
 			if mode != "unsynchronized" {
 				sampledAt := time.Now()
@@ -64,7 +64,7 @@ func TestFinalAttackStatsPreserveStopDropAndBandwidthWhenSaturated(t *testing.T)
 func TestProfileUpdatesPreserveFinalAttackTelemetryWhenSaturated(t *testing.T) {
 	s := newRunTestServer(t, model.PeerProcessConfig{Node: model.Node{ID: "node", RunID: "run", Role: "worker"}})
 	s.bandwidth = newBandwidthReporter()
-	s.telemetry.events = make(chan model.TraceEvent, 12)
+	s.telemetry.events = make(chan *model.TraceEvent, 12)
 	s.attacks = newAttackRuntime(s)
 	s.telemetry.startMeasurement([]string{"blocks"})
 	for i := 0; i < 20; i++ {
@@ -97,7 +97,7 @@ func TestProfileUpdatesPreserveFinalAttackTelemetryWhenSaturated(t *testing.T) {
 	found := map[string]model.TraceEvent{}
 	for len(s.telemetry.events) > 0 {
 		event := <-s.telemetry.events
-		found[event.Type] = event
+		found[event.Type] = *event
 	}
 	for _, kind := range []string{"telemetry_drop", "measurement_stop", "attack_stats", "bandwidth"} {
 		if found[kind].Sequence == 0 {
@@ -122,7 +122,7 @@ func testFinalAttackTelemetrySaturation(t *testing.T, mode string) {
 	t.Helper()
 	s := newRunTestServer(t, model.PeerProcessConfig{Node: model.Node{ID: "node", RunID: "run"}})
 	s.bandwidth = newBandwidthReporter()
-	s.telemetry.events = make(chan model.TraceEvent, 8)
+	s.telemetry.events = make(chan *model.TraceEvent, 8)
 	if mode != "runtime-activation" {
 		s.config.NodeConfig.Sink = &model.ProbabilityAttack{Enabled: attackBool(mode == "enabled"), Probability: attackFloat(1)}
 	}
@@ -142,7 +142,7 @@ func testFinalAttackTelemetrySaturation(t *testing.T, mode string) {
 	found := map[string]model.TraceEvent{}
 	for len(s.telemetry.events) > 0 {
 		event := <-s.telemetry.events
-		found[event.Type] = event
+		found[event.Type] = *event
 	}
 	for _, kind := range []string{"telemetry_drop", "measurement_stop", "attack_stats", "bandwidth"} {
 		if found[kind].Sequence == 0 {

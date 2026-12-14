@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
@@ -120,7 +121,7 @@ func TestEstimateControllerClockRetryHonorsCancellation(t *testing.T) {
 }
 
 func TestSynchronizedTelemetryUsesAndReportsControllerClock(t *testing.T) {
-	tel := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan model.TraceEvent, 1)}
+	tel := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan *model.TraceEvent, 1)}
 	tel.acceptClockEstimate(controllerClockEstimate{offset: 2 * time.Second, uncertainty: 4 * time.Millisecond}, time.Now())
 	before := time.Now().UTC().Add(2 * time.Second)
 	tel.emit(model.TraceEvent{Type: "deliver"})
@@ -183,7 +184,7 @@ func TestClockSnapshotIsAtomicAndExpiresAtAgeBoundary(t *testing.T) {
 }
 
 func TestStaleClockOmitsTrustMetadata(t *testing.T) {
-	tel := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan model.TraceEvent, 2)}
+	tel := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan *model.TraceEvent, 2)}
 	tel.acceptClockEstimate(controllerClockEstimate{offset: 2 * time.Second, uncertainty: 4 * time.Millisecond}, time.Now().Add(-controllerClockMaxAge-time.Second))
 	tel.emit(model.TraceEvent{Type: "deliver"})
 	event := <-tel.events
@@ -229,58 +230,62 @@ func TestPublicationTimestampAndUncertaintyUseOneClockSnapshot(t *testing.T) {
 }
 
 func TestClockSyncLoopUsesStateSpecificIntervalsAndStops(t *testing.T) {
-	tel := newTelemetry(model.Node{}, "", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	calls := make(chan time.Time, 3)
-	var attempt atomic.Int32
-	synchronize := func(context.Context, string) error {
-		n := attempt.Add(1)
-		calls <- time.Now()
-		switch n {
-		case 1:
-			tel.acceptClockEstimate(controllerClockEstimate{offset: time.Second, uncertainty: time.Millisecond}, time.Now())
-		case 2:
-			return errors.New("temporary failure")
-		case 3:
-			tel.acceptClockEstimate(controllerClockEstimate{offset: -2 * time.Second, uncertainty: 2 * time.Millisecond}, time.Now())
+	synctest.Test(t, func(t *testing.T) {
+		tel := newTelemetry(model.Node{}, "", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		start := time.Now()
+		calls := make(chan time.Duration, 4)
+		var attempt int
+		synchronize := func(context.Context, string) error {
+			attempt++
+			defer func() { calls <- time.Since(start) }()
+			switch attempt {
+			case 1:
+				tel.acceptClockEstimate(controllerClockEstimate{offset: time.Second, uncertainty: time.Millisecond}, time.Now())
+			case 2:
+				return errors.New("temporary failure")
+			case 3:
+				tel.acceptClockEstimate(controllerClockEstimate{offset: -2 * time.Second, uncertainty: 2 * time.Millisecond}, time.Now())
+			}
+			return nil
 		}
-		return nil
-	}
-	go func() {
-		defer close(done)
-		tel.clockSyncLoopWithIntervals(ctx, "controller", 5*time.Millisecond, 25*time.Millisecond, synchronize)
-	}()
-	nextCall := func() time.Time {
-		t.Helper()
+		go func() {
+			defer close(done)
+			tel.clockSyncLoopWithIntervals(ctx, "controller", controllerClockUnsyncedInterval, controllerClockResyncInterval, synchronize)
+		}()
+		synctest.Wait()
+		var elapsed time.Duration
+		for i, interval := range []time.Duration{controllerClockUnsyncedInterval, controllerClockResyncInterval, controllerClockResyncInterval} {
+			time.Sleep(interval)
+			// Wait for the callback to finish publishing the sample before
+			// inspecting it, including after the failed refresh.
+			synctest.Wait()
+			elapsed += interval
+			if len(calls) != 1 {
+				t.Fatalf("got %d refreshes at %s, want one", len(calls), elapsed)
+			}
+			if at := <-calls; at != elapsed {
+				t.Fatalf("expected call %d at %s, got %s", i+1, elapsed, at)
+			}
+			wantOffset, wantUncertainty := time.Second, time.Millisecond
+			if i == 2 {
+				wantOffset, wantUncertainty = -2*time.Second, 2*time.Millisecond
+			}
+			offset, uncertainty, synchronized := tel.clockSnapshot()
+			if !synchronized || offset != wantOffset || uncertainty != wantUncertainty {
+				t.Fatalf("sample after call %d: %s %s %t", i+1, offset, uncertainty, synchronized)
+			}
+		}
+		cancel()
+		synctest.Wait()
 		select {
-		case at := <-calls:
-			return at
-		case <-time.After(time.Second):
-			cancel()
-			<-done
-			t.Fatal("clock maintenance did not run on schedule")
-			return time.Time{}
+		case <-done:
+		default:
+			t.Fatal("clock synchronization loop leaked after cancellation")
 		}
-	}
-	first, second, third := nextCall(), nextCall(), nextCall()
-	if second.Sub(first) < 15*time.Millisecond || third.Sub(second) < 15*time.Millisecond {
-		cancel()
-		<-done
-		t.Fatalf("synchronized refresh used the unsynchronized cadence: %s, %s", second.Sub(first), third.Sub(second))
-	}
-	offset, uncertainty, synchronized := tel.clockSnapshot()
-	if !synchronized || offset != -2*time.Second || uncertainty != 2*time.Millisecond {
-		cancel()
-		<-done
-		t.Fatalf("periodic refresh did not publish the new sample: %s %s %t", offset, uncertainty, synchronized)
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(300 * time.Millisecond):
-		t.Fatal("clock synchronization loop leaked after cancellation")
-	}
+	})
 }
 
 func TestServerRunContinuesWithoutInitialClockSync(t *testing.T) {
@@ -296,7 +301,7 @@ func TestServerRunContinuesWithoutInitialClockSync(t *testing.T) {
 			readyOnce.Do(func() { close(ready) })
 			w.WriteHeader(http.StatusAccepted)
 		case "/api/v1/telemetry":
-			w.WriteHeader(http.StatusAccepted)
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
 		}

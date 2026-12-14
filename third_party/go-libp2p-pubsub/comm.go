@@ -114,24 +114,28 @@ func (p *PubSub) notifyPeerDead(pid peer.ID) {
 	}
 }
 
+type peerStreamResult struct {
+	pid    peer.ID
+	queue  *rpcQueue
+	stream network.Stream // nil if opening failed
+}
+
 func (p *PubSub) handleNewPeer(ctx context.Context, pid peer.ID, outgoing *rpcQueue) {
-	s, err := p.host.NewStream(p.ctx, pid, p.rt.Protocols()...)
+	// The last connection may close after the event loop checked it, in
+	// particular during backoff. Stream maintenance must not reconnect it.
+	streamCtx := network.WithNoDial(ctx, "PubSub streams use existing connections")
+	s, err := p.host.NewStream(streamCtx, pid, p.rt.Protocols()...)
 	if err != nil {
 		log.Debug("opening new stream to peer: ", err, pid)
-
-		select {
-		case p.newPeerError <- pid:
-		case <-ctx.Done():
-		}
-
-		return
+		s = nil
 	}
 
-	go p.handleSendingMessages(ctx, s, outgoing)
-	go p.handlePeerDead(s)
 	select {
-	case p.newPeerStream <- s:
+	case p.newPeerStream <- peerStreamResult{pid: pid, queue: outgoing, stream: s}:
 	case <-ctx.Done():
+		if s != nil {
+			s.Reset()
+		}
 	}
 }
 

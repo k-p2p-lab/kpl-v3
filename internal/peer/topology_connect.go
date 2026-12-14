@@ -38,6 +38,12 @@ func (s *Server) connectTopologyPeer(ctx context.Context, info peer.AddrInfo) er
 		if !retryTopologyDial(err) {
 			return fmt.Errorf("connect topology neighbor %s: %w", info.ID, err)
 		}
+		// Both endpoints may dial at once and enter the same transport
+		// backoff. Stagger the retry schedules so they don't collide again
+		// when it expires. Either endpoint can still establish the link.
+		if attempt == 0 && s.host.ID() > info.ID {
+			delay += 50 * time.Millisecond
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

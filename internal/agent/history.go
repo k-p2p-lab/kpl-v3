@@ -91,7 +91,9 @@ func (h *agentHistory) saveFence(id string, generation uint64) error {
 		return err
 	}
 	if exists && previous >= generation {
-		return nil
+		// An earlier rename may have installed this value and then failed to
+		// sync its directory. Confirm durability before acknowledging a retry.
+		return syncTelemetryDirectory(filepath.Join(h.directory, "fences"))
 	}
 	data, _ := json.Marshal(generation)
 	return writeTelemetryFile(h.path("fences", id), data)
@@ -121,7 +123,9 @@ func (s *Server) lockAdmission(ctx context.Context, request model.CreateNodeRequ
 		}
 		// Telemetry admission may be waiting for disk I/O. Sample its pressure
 		// before taking the state lock used by heartbeats and lifetime stops.
-		s.eventsMu.Lock()
+		if err := s.eventsMu.LockContext(ctx); err != nil {
+			return err
+		}
 		pendingTerminations := len(s.terminations)
 		telemetryFull := s.spool != nil && (s.pendingEventsLocked() >= telemetryBacklogEvents || s.pendingBytesLocked() >= telemetryBacklogBytes)
 		s.eventsMu.Unlock()

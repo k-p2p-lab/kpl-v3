@@ -18,6 +18,8 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+const journalKeyPageSize = 2048
+
 func journalIndexWorkerFactory(_ context.Context, raw json.RawMessage, peer *workerproc.Peer) (workerproc.Handler, error) {
 	var start workerSummaryStart
 	if err := json.Unmarshal(raw, &start); err != nil {
@@ -31,7 +33,7 @@ func journalIndexWorkerFactory(_ context.Context, raw json.RawMessage, peer *wor
 			return nil, errors.New("unknown telemetry index operation")
 		}
 		snapshot := workerSnapshotFromDescriptor(ctx, peer, 0, start.Snapshot)
-		keys := make([][]byte, 0, 2048)
+		keys := make([][]byte, 0, journalKeyPageSize)
 		flush := func() error {
 			if len(keys) == 0 {
 				return nil
@@ -75,7 +77,7 @@ func (s *Server) requestJournalIndexRecovery(id string) {
 		return
 	}
 	s.cancelMu.Lock()
-	if s.shuttingDown || len(s.experimentQueue) >= analysisJobLimit {
+	if s.queueStoppingLocked() || len(s.experimentQueue) >= analysisJobLimit {
 		s.cancelMu.Unlock()
 		s.journalRecovery.Delete(id)
 		return
@@ -138,11 +140,23 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 	}
 	if err == nil {
 		var recovered []model.TraceEvent
-		recovered, err = recoverJournalAppend(root, db)
+		recovered, err = recoverJournalAppend(root, db, id)
 		if len(recovered) != 0 {
 			s.state.publishJournalEvents(id, recovered)
-			s.state.markRunArchiveDirty(id)
 		}
+	}
+	var probeOnly, upgrade bool
+	if err == nil {
+		err = db.View(func(tx *bolt.Tx) error {
+			meta := tx.Bucket([]byte("meta"))
+			if journalKeyFormat(meta) != journalTypedKeys {
+				upgrade = journalKeyFormat(meta) == journalLegacyKeys
+				return errJournalIndexRequired
+			}
+			_, known := journalBoundary(meta)
+			probeOnly = !known
+			return nil
+		})
 	}
 	if db != nil {
 		err = errors.Join(err, db.Close())
@@ -151,10 +165,13 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 		root.Close()
 	}
 	s.state.persistMu.Unlock()
+	if err == nil && probeOnly {
+		err = errJournalIndexRequired
+	}
 	if !errors.Is(err, errJournalIndexRequired) {
 		return err
 	}
-	snapshot, err := s.captureResultFilesContext(ctx, id, true)
+	snapshot, err := s.captureResultFilesWithOptions(ctx, id, true, captureJournalFiles)
 	if err != nil {
 		return err
 	}
@@ -164,6 +181,11 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 			snapshot.close()
 		}
 	}()
+	if probeOnly {
+		// The old index is still authoritative. Just publish the probed
+		// boundary against the same validated snapshot as a full rebuild.
+		return s.publishJournalIndex(ctx, id, snapshot, nil)
+	}
 	source := s.workerSnapshotSource([]*resultSnapshot{snapshot})
 	stage := []byte("rebuild-" + rand.Text())
 	// A staging bucket is never used for admission until the captured source
@@ -242,11 +264,11 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 			return nil, errors.New("unknown telemetry index broker operation")
 		}
 		var keys [][]byte
-		if err := json.Unmarshal(raw, &keys); err != nil || len(keys) > 2048 {
+		if err := json.Unmarshal(raw, &keys); err != nil || len(keys) > journalKeyPageSize {
 			return nil, errors.New("invalid telemetry identity page")
 		}
 		for _, key := range keys {
-			if len(key) != sha256.Size {
+			if !validJournalKeySize(key) {
 				return nil, errors.New("invalid telemetry identity key")
 			}
 		}
@@ -310,6 +332,66 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 	if err := errors.Join(executeErr, closeErr); err != nil {
 		return err
 	}
+	if upgrade {
+		if err := s.verifyLegacyJournalKeys(ctx, path, stage); err != nil {
+			return err
+		}
+	}
+	err = s.publishJournalIndex(ctx, id, snapshot, stage)
+	committed = err == nil
+	return err
+}
+
+// A truncated or replaced source must not silently revoke an old receipt.
+// The build lock keeps both buckets stable. Release persistMu and the file
+// between pages so other Runs can continue recording during a large upgrade.
+func (s *Server) verifyLegacyJournalKeys(ctx context.Context, path string, stage []byte) error {
+	var next []byte
+	for {
+		if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+			return err
+		}
+		var err error
+		next, err = verifyJournalKeyPage(ctx, path, stage, next)
+		s.state.persistMu.Unlock()
+		if err != nil || next == nil {
+			return err
+		}
+	}
+}
+
+func verifyJournalKeyPage(ctx context.Context, path string, stage, start []byte) ([]byte, error) {
+	root, db, err := openJournalIndexMode(path, true)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	defer db.Close()
+	var next []byte
+	err = db.View(func(tx *bolt.Tx) error {
+		old, rebuilt := journalActiveBucket(tx), tx.Bucket(stage)
+		if old == nil || rebuilt == nil || journalKeyFormat(tx.Bucket([]byte("meta"))) != journalLegacyKeys {
+			return errors.New("telemetry identity index changed during upgrade")
+		}
+		from, to := old.Cursor(), rebuilt.Cursor()
+		key, _ := from.Seek(start)
+		for n := 0; key != nil && n < journalKeyPageSize; n++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			match, _ := to.Seek(key)
+			if len(key) != sha256.Size || !bytes.HasPrefix(match, key) {
+				return errors.New("telemetry source is missing an indexed event")
+			}
+			key, _ = from.Next()
+		}
+		next = bytes.Clone(key)
+		return nil
+	})
+	return next, err
+}
+
+func (s *Server) publishJournalIndex(ctx context.Context, id string, snapshot *resultSnapshot, stage []byte) error {
 	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
 		return err
 	}
@@ -317,29 +399,35 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 	if deleted, err := s.state.resultWriteFencedLocked(id); err != nil || deleted {
 		return err
 	}
-	root, db, err = openJournalIndex(path)
+	root, db, err := openJournalIndex(filepath.Join(s.config.DataDir, currentRunsDirectory, id))
 	if err != nil {
 		return err
 	}
 	defer root.Close()
 	defer db.Close()
-	revision, err := sourceRevisionAt(root, id)
+	revision, err := eventRevisionAt(root, id)
 	if err != nil || revision != snapshot.result.SourceRevision {
 		return errors.Join(err, errors.New("telemetry index source changed during reconstruction"))
 	}
-	err = db.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if stage == nil && journalActiveBucket(tx) == nil {
+			return errors.New("telemetry index disappeared during boundary check")
+		}
 		meta, err := tx.CreateBucketIfNotExists([]byte("meta"))
 		if err != nil {
+			return err
+		}
+		if err := setJournalBoundary(meta, snapshot.journalNeedsLF); err != nil || stage == nil {
 			return err
 		}
 		old := append([]byte(nil), meta.Get([]byte("active"))...)
 		if err := meta.Put([]byte("active"), stage); err != nil {
 			return err
 		}
-		if err := meta.Put([]byte("ready"), []byte{1}); err != nil {
+		if err := meta.Put([]byte("ready"), []byte{journalTypedKeys}); err != nil {
 			return err
 		}
 		if len(old) != 0 && !bytes.Equal(old, stage) {
@@ -347,8 +435,6 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 		}
 		return nil
 	})
-	committed = err == nil
-	return err
 }
 
 func journalIndexCleanAndReady(path string) (bool, error) {
@@ -362,7 +448,9 @@ func journalIndexCleanAndReady(path string) (bool, error) {
 	ready := false
 	err = db.View(func(tx *bolt.Tx) error {
 		if meta := tx.Bucket([]byte("meta")); meta != nil {
-			ready = journalActiveBucket(tx) != nil && len(meta.Get([]byte("pending"))) == 0
+			_, known := journalBoundary(meta)
+			ready = journalKeyFormat(meta) == journalTypedKeys && journalActiveBucket(tx) != nil &&
+				len(meta.Get([]byte("pending"))) == 0 && known
 		}
 		return nil
 	})

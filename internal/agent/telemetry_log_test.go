@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,129 @@ import (
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
+
+func (s *Server) enqueueEvents(batch model.EventBatch) bool {
+	ok, _ := s.admitTelemetry(context.Background(), batch)
+	return ok
+}
+
+type telemetryEncodingProbe struct {
+	server *Server
+	calls  int
+}
+
+func (p *telemetryEncodingProbe) MarshalJSON() ([]byte, error) {
+	p.calls++
+	if !p.server.eventsMu.TryLock() {
+		return nil, fmt.Errorf("event encoded while holding eventsMu")
+	}
+	p.server.eventsMu.Unlock()
+	return []byte(`"line\n<&>"`), nil
+}
+
+func TestTelemetryLineLimitsAndOffsetsMatchPersistedJSON(t *testing.T) {
+	events := []model.TraceEvent{
+		{RunID: "a", EventID: "one"},
+		{RunID: "b", EventID: "two", Fields: map[string]any{"text": strings.Repeat("한글\n\"<&>", 512)}},
+		{RunID: "a", EventID: "three", Sequence: ^uint64(0)},
+	}
+	var lines [][]byte
+	total, limit := 0, 0
+	for i := range events {
+		line, err := json.Marshal(&events[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, line)
+		total += len(line)
+		limit = max(limit, len(line))
+	}
+	w, err := encodeTelemetryWrite(events, limit)
+	if err != nil || len(w.records) != len(events) || w.size() != int64(total) || len(w.data) != total+len(events) {
+		t.Fatalf("invalid event window at exact line limit: count=%d size=%d err=%v", len(w.records), w.size(), err)
+	}
+	offset := 0
+	for i, r := range w.records {
+		end := offset + r.size
+		if r.offset != int64(offset) || r.size != len(lines[i]) || r.runID != events[i].RunID ||
+			!bytes.Equal(w.data[offset:end], lines[i]) || w.data[end] != '\n' {
+			t.Fatalf("unexpected JSONL record %d: %+v", i, r)
+		}
+		offset = end + 1
+	}
+	if rejected, err := encodeTelemetryWrite(events, limit-1); err == nil || len(rejected.data) != 0 || len(rejected.records) != 0 {
+		t.Fatal("oversized line exposed an earlier prefix")
+	}
+}
+
+func TestTelemetryAdmissionEncodesOnceBeforeTakingQueueLock(t *testing.T) {
+	dir := t.TempDir()
+	spool, err := readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{spool: spool, config: Config{ID: "a&b"}}
+	probe := &telemetryEncodingProbe{server: server}
+	batch := model.EventBatch{AgentID: "old", Events: []model.TraceEvent{
+		{EventID: "first", RunID: "r1", Fields: map[string]any{"value": probe}},
+		{EventID: "second", RunID: "r2", AgentID: "old"},
+	}}
+	if ok, err := server.admitTelemetry(t.Context(), batch); !ok || err != nil || probe.calls != 1 {
+		t.Fatalf("accepted=%v err=%v encodes=%d", ok, err, probe.calls)
+	}
+	restored, events, err := openTelemetrySpool(dir)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("read back %d events: %v", len(events), err)
+	}
+	if events[0].Fields["value"] != "line\n<&>" || events[0].AgentID != "a&b" || events[1].AgentID != "a&b" ||
+		events[0].EventID != "first" || events[1].EventID != "second" || restored.bytes != spool.bytes {
+		t.Fatalf("normalized data, ordering or byte count changed: %+v", events)
+	}
+}
+
+func TestTelemetryRejectsExpandedSuffixBeforeWritingPrefix(t *testing.T) {
+	spool, err := readTelemetrySpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{spool: spool, config: Config{ID: "agent"}}
+	body := `{"events":[{"eventId":"first"},{"eventId":"` + strings.Repeat("<", model.MaxEventBatchBytes/6+1) + `"}]}`
+	response := httptest.NewRecorder()
+	s.handleTelemetry(response, httptest.NewRequest(http.MethodPost, "/api/v1/telemetry", strings.NewReader(body)))
+	if response.Code != http.StatusRequestEntityTooLarge || len(spool.records) != 0 || spool.active != nil {
+		t.Fatalf("oversized suffix admitted: HTTP %d, pending %d", response.Code, len(spool.records))
+	}
+}
+
+func TestTelemetryRejectsEventsThatOutgrowControllerBatchOnReceipt(t *testing.T) {
+	for _, e := range []model.TraceEvent{
+		{Type: "measurement_terminated", Timestamp: time.Unix(1, 0).UTC()},
+		{Type: "measurement_stop"},
+	} {
+		t.Run(e.Type, func(t *testing.T) {
+			spool, err := readTelemetrySpool(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &Server{spool: spool, config: Config{ID: "agent"}}
+			e.AgentID = s.config.ID
+			e.Fields = map[string]any{"padding": ""}
+			base, err := json.Marshal(model.EventBatch{AgentID: e.AgentID, Events: []model.TraceEvent{e}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			space := model.MaxEventBatchBytes - len(base)
+			padding := strings.Repeat("<", space/6) + strings.Repeat("x", space%6)
+			body := strings.Replace(string(base), `"padding":""`, `"padding":"`+padding+`"`, 1)
+			body = strings.Replace(body, `"events":[`, `"events":[{"eventId":"first"},`, 1)
+			w := httptest.NewRecorder()
+			s.handleTelemetry(w, httptest.NewRequest(http.MethodPost, "/api/v1/telemetry", strings.NewReader(body)))
+			if w.Code != http.StatusRequestEntityTooLarge || len(spool.records) != 0 || spool.active != nil {
+				t.Fatalf("acknowledged unforwardable event: status %d, records %d", w.Code, len(spool.records))
+			}
+		})
+	}
+}
 
 func TestTelemetryLogReusesPayloadAndAcknowledgmentInodes(t *testing.T) {
 	dir := t.TempDir()
@@ -60,6 +184,52 @@ func TestTelemetryLogReusesPayloadAndAcknowledgmentInodes(t *testing.T) {
 	}
 	if _, err := restored.acknowledge(1); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTelemetryRejectsRepeatedEnvelopeFieldsBeforeSpooling(t *testing.T) {
+	spool, err := readTelemetrySpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{spool: spool, config: Config{ID: "agent"}}
+	body := `{"events":[{"eventId":"first"}],"Events":[{"eventId":"second"}]}`
+	w := httptest.NewRecorder()
+	s.handleTelemetry(w, httptest.NewRequest(http.MethodPost, "/api/v1/telemetry", strings.NewReader(body)))
+	if w.Code != http.StatusBadRequest || len(spool.records) != 0 || spool.active != nil {
+		t.Fatalf("ambiguous batch returned HTTP %d, pending %d", w.Code, len(spool.records))
+	}
+}
+
+func TestTelemetryAdmissionPreservesNumbersAcrossRecovery(t *testing.T) {
+	dir := t.TempDir()
+	spool, err := readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{spool: spool, config: Config{ID: "agent"}}
+	post := func(body string) int {
+		w := httptest.NewRecorder()
+		server.handleTelemetry(w, httptest.NewRequest(http.MethodPost, "/api/v1/telemetry", strings.NewReader(body)))
+		return w.Code
+	}
+	if code := post(`{"events":[{"fields":{"nested":[{"overflow":1e400}]}}]}`); code != http.StatusBadRequest {
+		t.Fatalf("unreadable event admitted with status %d", code)
+	}
+	if code := post(`{"events":[` + strings.Repeat(`{},`, model.MaxEventBatchEvents) + `{}]}`); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("excess event count returned status %d", code)
+	}
+	const fields = `{"nested":[-9007199254740993,18446744073709551615],"revision":9007199254740993}`
+	if code := post(`{"events":[{"runId":"r","type":"profile_config_applied","fields":` + fields + `}]}`); code != http.StatusNoContent {
+		t.Fatalf("event rejected with status %d", code)
+	}
+	restored, err := readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, count, err := restored.marshalPrefix("agent")
+	if err != nil || count != 1 || !strings.Contains(string(data), fields) {
+		t.Fatalf("recovered telemetry changed numeric fields: %s count=%d err=%v", data, count, err)
 	}
 }
 
@@ -195,6 +365,44 @@ func TestTelemetryAdmissionWaitsWithoutDecodingAndCancels(t *testing.T) {
 	}
 }
 
+func TestTelemetryCanceledWhileWaitingForSpoolReleasesDecoder(t *testing.T) {
+	spool, err := readTelemetrySpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{config: Config{ID: "agent"}, spool: spool}
+	const payload = `{"events":[{"runId":"r","eventId":"pending"}]}`
+	s.eventsMu.Lock()
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	body := strings.NewReader(payload)
+	done := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.handleTelemetry(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/telemetry", body))
+		done <- w.Code
+	}()
+	select {
+	case code := <-done:
+		s.eventsMu.Unlock()
+		if ctx.Err() == nil || body.Len() != 0 || code != http.StatusServiceUnavailable {
+			t.Fatalf("expected pre-commit cancellation after decoding, status=%d unread=%d err=%v", code, body.Len(), ctx.Err())
+		}
+	case <-time.After(2 * time.Second):
+		s.eventsMu.Unlock()
+		<-done
+		t.Fatal("canceled request held its decoder while waiting for the spool")
+	}
+	if len(spool.records) != 0 || s.telemetryDecoders.Load() != 0 || s.spoolError != nil {
+		t.Fatal("pre-commit cancellation affected admission or durable state")
+	}
+	w := httptest.NewRecorder()
+	s.handleTelemetry(w, httptest.NewRequest(http.MethodPost, "/api/v1/telemetry", strings.NewReader(payload)))
+	if w.Code != http.StatusNoContent || len(spool.records) != 1 {
+		t.Fatalf("retry returned %d with %d records", w.Code, len(spool.records))
+	}
+}
+
 func BenchmarkTelemetryForwardingWindow(b *testing.B) {
 	spool, err := readTelemetrySpool(b.TempDir())
 	if err != nil {
@@ -262,6 +470,138 @@ func TestTelemetryFormatGuardPreventsSilentDowngradeAndClearsAfterDrain(t *testi
 	files, err := os.ReadDir(spool.directory)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("drained spool cannot roll back: %d files %v", len(files), err)
+	}
+}
+
+func TestTelemetryRecoveryRestoresMissingFormatGuard(t *testing.T) {
+	dir := t.TempDir()
+	spool, err := readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.append([]model.TraceEvent{{EventID: "one"}, {EventID: "two"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := spool.acknowledge(1); err != nil || n != 1 {
+		t.Fatalf("first ACK: %d, %v", n, err)
+	}
+	marker := filepath.Join(spool.directory, telemetryFormatMarker)
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := restored.loadPrefix()
+	if err != nil || len(events) != 1 || events[0].EventID != "two" {
+		t.Fatalf("wrong pending evidence: %+v, %v", events, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != telemetryFormatData {
+		t.Fatalf("pending JSONL exposed to an old Agent after recovery: %q, %v", data, err)
+	}
+}
+
+func TestTelemetryRecoveryRemovesOnlyAbandonedSpoolFiles(t *testing.T) {
+	dir := t.TempDir()
+	spool, err := readTelemetrySpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A crash between syncing a new segment and installing its final name.
+	tmp, err := os.CreateTemp(spool.directory, ".spool-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A crash after unlinking a drained payload, before unlinking its ACK.
+	if err := spool.append([]model.TraceEvent{{EventID: "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := spool.acknowledge(1); err != nil || n != 1 {
+		t.Fatalf("first ACK: %d, %v", n, err)
+	}
+	removed := filepath.Join(spool.directory, spool.active.name)
+	if err := os.Remove(removed); err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.TrimSuffix(removed, "l") + ".ack"
+	if err := os.WriteFile(legacy, []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	spool.active = nil
+	if err := spool.append([]model.TraceEvent{{EventID: "already sent"}, {EventID: "pending"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := spool.acknowledge(1); err != nil || n != 1 {
+		t.Fatalf("second ACK: %d, %v", n, err)
+	}
+	live := filepath.Join(spool.directory, spool.active.name)
+	other := filepath.Join(spool.directory, "other.json.ack")
+	keep := filepath.Join(spool.directory, ".spool-backup")
+	for _, path := range []string{other, keep} {
+		if err := os.WriteFile(path, []byte("untouched"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	folder, err := os.MkdirTemp(spool.directory, ".spool-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(spool.directory, ".spool-0000000002")
+	if err := os.Symlink(live, link); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		restored, err := readTelemetrySpool(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events, err := restored.loadPrefix()
+		if err != nil || len(events) != 1 || events[0].EventID != "pending" {
+			t.Fatalf("wrong queue after recovery: %+v, %v", events, err)
+		}
+		for _, path := range []string{tmp.Name(), removed + ".ack", legacy} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Errorf("abandoned queue file remains: %s, %v", path, err)
+			}
+		}
+		for _, path := range []string{other, keep, folder, link, live, live + ".ack"} {
+			if _, err := os.Lstat(path); err != nil {
+				t.Errorf("recovery lost %s: %v", path, err)
+			}
+		}
+	}
+}
+
+func TestTelemetryFormatGuardRemovalSyncFailureAllowsSafeRetry(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires directory permission enforcement")
+	}
+	spool, err := readTelemetrySpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.ensureLogFormat(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(spool.directory, 0300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(spool.directory, 0700) })
+	if err := spool.releaseIdleLog(); err == nil {
+		t.Fatal("unconfirmed marker removal reported success")
+	}
+	if err := os.Chmod(spool.directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.append([]model.TraceEvent{{EventID: "retry"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(spool.directory, telemetryFormatMarker)); err != nil {
+		t.Fatalf("new evidence lost its format guard: %v", err)
 	}
 }
 

@@ -23,7 +23,7 @@ func TestMeasurementStartReportsActualSubscriptionTopics(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			config := model.NodeConfig{GossipSub: model.GossipSubConfig{TopicMode: mode, Topics: []string{"topic-b", "topic-a"}}}.WithDefaults()
-			server := &Server{config: model.PeerProcessConfig{NodeConfig: config}, host: newConfigTestHost(t), topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{events: make(chan model.TraceEvent, 100)}}
+			server := &Server{config: model.PeerProcessConfig{NodeConfig: config}, host: newConfigTestHost(t), topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{events: make(chan *model.TraceEvent, 100)}}
 			defer server.Close()
 			if mode == "disabled" {
 				server.telemetry.startMeasurement(nil)
@@ -42,7 +42,7 @@ func TestMeasurementStartReportsActualSubscriptionTopics(t *testing.T) {
 				switch event.Type {
 				case "measurement_start":
 					starts++
-					start = event
+					start = *event
 				case "measurement_checkpoint":
 					checkpoints++
 					if stops > 0 {
@@ -50,7 +50,7 @@ func TestMeasurementStartReportsActualSubscriptionTopics(t *testing.T) {
 					}
 				case "measurement_stop":
 					stops++
-					stop = event
+					stop = *event
 				}
 			}
 			want := []string{}
@@ -108,7 +108,7 @@ func TestServerRunWaitsForFinalMeasurementDrain(t *testing.T) {
 					checkpointOnce.Do(func() { close(checkpointReceived) })
 				}
 			}
-			w.WriteHeader(http.StatusAccepted)
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
 		}

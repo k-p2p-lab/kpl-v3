@@ -203,7 +203,7 @@ func (s *Server) recordTopologyPlan(ctx context.Context, runID string, phase sce
 		"topologyId": planID, "phase": phase.Name, "group": phase.Group, "model": phase.Topology.Model,
 		"seed": seed, "config": phase.Topology, "nodes": len(targets), "edges": edges, "generatorVersion": 1, "scope": "gossipsub-mesh",
 	}}
-	if err := s.state.appendEvents(model.EventBatch{Events: []model.TraceEvent{summary}}); err != nil {
+	if err := s.state.appendEventsContext(ctx, model.EventBatch{Events: []model.TraceEvent{summary}}); err != nil {
 		return err
 	}
 	// Record the intended graph independently of later acknowledgements. Write
@@ -225,7 +225,7 @@ func (s *Server) recordTopologyPlan(ctx context.Context, runID string, phase sce
 			batch.Events = append(batch.Events, model.TraceEvent{RunID: runID, NodeID: targets[i].ID, PeerID: targets[i].PeerID,
 				Type: "topology_assignment", Topic: phase.Topic, Fields: fields})
 		}
-		if err := s.state.appendEvents(batch); err != nil {
+		if err := s.state.appendEventsContext(ctx, batch); err != nil {
 			return err
 		}
 	}

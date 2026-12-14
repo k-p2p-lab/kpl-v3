@@ -166,7 +166,7 @@ func TestBandwidthReporterMeasuresRealLibp2pStreamBytes(t *testing.T) {
 func TestFinalBandwidthSurvivesSaturatedTelemetry(t *testing.T) {
 	server := newRunTestServer(t, model.PeerProcessConfig{Node: model.Node{ID: "node", RunID: "run"}})
 	server.bandwidth = newBandwidthReporter()
-	server.telemetry.events = make(chan model.TraceEvent, 8)
+	server.telemetry.events = make(chan *model.TraceEvent, 8)
 	server.telemetry.startMeasurement([]string{"topic"})
 	for i := 0; i < 20; i++ {
 		server.telemetry.emit(model.TraceEvent{Type: "deliver"})
@@ -178,10 +178,10 @@ func TestFinalBandwidthSurvivesSaturatedTelemetry(t *testing.T) {
 	for len(server.telemetry.events) > 0 {
 		e := <-server.telemetry.events
 		if e.Type == "measurement_stop" {
-			stop = e
+			stop = *e
 		}
 		if e.Type == "bandwidth" {
-			final = e
+			final = *e
 		}
 	}
 	if stop.Sequence == 0 || final.Sequence <= stop.Sequence || final.Bandwidth == nil || !final.Bandwidth.Final || final.Bandwidth.SentBytes != 321 {

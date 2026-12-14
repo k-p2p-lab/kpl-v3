@@ -5,6 +5,10 @@
     typeof module !== "undefined" && module.exports
       ? require("./research-charts.js")
       : root.KPLResearch;
+  const B =
+    typeof module !== "undefined" && module.exports
+      ? require("./batch-analysis.js")
+      : root.KPLBatchAnalysis;
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
   const divide = (a, b) =>
     finite(a) && finite(b) && b !== 0 && finite(a / b) ? a / b : null;
@@ -310,6 +314,7 @@
   const predict = (fit, row) =>
     fit.ok ? row.reduce((sum, v, i) => sum + v * fit.coefficients[i], 0) : null;
   function meanDistribution(curves) {
+    curves = curves.filter(curve => curve.length);
     const xs = [...new Set(curves.flatMap((c) => c.map((p) => p.x)))].sort(
       (a, b) => a - b,
     );
@@ -319,20 +324,34 @@
       y: maps.reduce((sum, m) => sum + (m.get(x) || 0), 0) / curves.length,
     }));
   }
+  function runDistribution(analysis, key) {
+    const research = analysis.research;
+    const curve = research?.[key];
+    if (curve?.length) return curve;
+    // The compact summary can have an empty arrival curve both when reach is
+    // measured zero and when timing or the receiver population is unknown.
+    if (research?.eligiblePopulation > 0 &&
+      ((key === "propagationCDF" && research.summary?.reachability?.average === 0) ||
+       (key === "duplicateCDF" && analysis.metrics?.duplicates === 0))) {
+      return [{ x: 0, y: 0 }];
+    }
+    return [];
+  }
   function buildCharts(entries, options = {}) {
-    const groups = aggregate(entries),
+    const selected = aggregate(entries).filter(
+        g => !finite(options.p) || g.params.p === options.p,
+      ),
       charts = [],
-      seriesNames = [...new Set(groups.map((g) => g.series))],
-      cases = [...new Set(groups.map((g) => g.case))],
+      seriesNames = [...new Set(selected.map((g) => g.series))],
+      cases = [...new Set(selected.map((g) => g.case))],
       baseline = options.baselineSeries || seriesNames[0],
       reference = options.referenceCase || cases[0],
       chosen = options.metric || "frt",
-      source = `Compared saved analyses: ${entries.map((e) => e.analysis.result?.id || e.case).join(", ")}`;
+      source = `Compared saved analyses: ${selected.flatMap(g => g.runs.map(a => a.result?.id || g.case)).join(", ")}`;
+    if (finite(options.p) && !selected.length)
+      throw new Error(`No selected case matches p=${options.p}%.`);
     const add = (id, title, xLabel, yLabel, series, extra = {}) =>
       charts.push({ id, title, xLabel, yLabel, series, source, ...extra });
-    const selected = groups.filter(
-      (g) => !finite(options.p) || g.params.p === options.p,
-    );
     const xValue = (g) =>
       options.x && options.x !== "case"
         ? finite(g.params[options.x])
@@ -344,13 +363,13 @@
     const available = [
       ...new Set([
         ...Object.keys(R.labels),
-        ...groups.flatMap((g) =>
+        ...selected.flatMap((g) =>
           g.runs.flatMap((a) => Object.keys(a.research?.summary || {})),
         ),
       ]),
     ];
     for (const key of available) {
-      if (key !== chosen && !groups.some((g) => finite(metric(g, key).mean)))
+      if (key !== chosen && !selected.some((g) => finite(metric(g, key).mean)))
         continue;
       add(
         `repeat-${key}`,
@@ -783,9 +802,9 @@
       const observed = meanDistribution(
           g.runs.map((a) => a.research?.degreeDistribution || []),
         ),
-        fitted = R.averageCurves(
-          g.runs.map((a) => a.research?.degreeFit?.density || []),
-        );
+        fitted = B.average(
+          g.runs.map((a) => a.research?.degreeFit?.density || []), "line",
+        ).map(({ x, y }) => ({ x, y }));
       const predicted = observed.map((p) => ({
         x: p.x,
         y: studentPDF(p.x, df, loc, scale),
@@ -853,10 +872,10 @@
               ? "Degree"
               : "Time (s)",
           normalize ? "Relative peak (max = 1)" : "Original value",
-          groups.map((g) => {
+          selected.map((g) => {
             const points = (
                 key.endsWith("CDF") ? R.averageCurves : meanDistribution
-              )(g.runs.map((a) => a.research?.[key] || [])),
+              )(g.runs.map(a => runDistribution(a, key)).filter(curve => curve.length)),
               peak = points.reduce((m, p) => Math.max(m, p.y), 0);
             return {
               name: `${g.series} / ${g.case}`,

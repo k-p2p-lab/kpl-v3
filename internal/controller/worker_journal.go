@@ -59,6 +59,11 @@ func (s *state) appendJournalEventsContext(ctx context.Context, runID string, ev
 }
 
 func (s *state) publishJournalEvents(runID string, accepted []model.TraceEvent) {
+	// A retry may have completed a pending append even if every event in
+	// the retry itself was already indexed. Archive the recovered bytes too.
+	if runID != "" {
+		s.markRunArchiveDirty(runID)
+	}
 	retired, _ := s.lookupRetiredRun(runID)
 	s.mu.Lock()
 	for _, event := range accepted {

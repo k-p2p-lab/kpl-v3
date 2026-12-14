@@ -119,7 +119,7 @@
           if (!Array.isArray(result))
             throw new Error("Unexpected saved results response.");
           saved = result.filter(
-            (r) => !["unreadable", "queued"].includes(r.state),
+            (r) => !["unreadable", "queued", "missing"].includes(r.state),
           );
           displayed = rows();
           status(

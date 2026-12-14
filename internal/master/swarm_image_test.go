@@ -178,3 +178,21 @@ func TestSwarmImageInspectRejectsMalformedMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestImageInspectExplicitReferenceDoesNotBecomeConfiguredImage(t *testing.T) {
+	s, r, out := newSwarmFixture(t, "image-inspect")
+	s.a = s.a.WithEnv(map[string]*string{"KPL_IMAGE": nil})
+	ref := "registry.example.test/override:tag"
+	r.handle = func(_ context.Context, c Command) (string, error) {
+		if !slices.Equal(c.Args, []string{"image", "inspect", "--format", "{{json .}}", ref}) {
+			t.Fatalf("unexpected command: %v", c.Args)
+		}
+		return `{"Id":"sha256:` + strings.Repeat("a", 64) + `"}`, nil
+	}
+	if err := s.a.RunSwarm(t.Context(), "image-inspect", []string{ref}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Configured image: unknown\nInspecting local image: "+ref+"\n") {
+		t.Fatalf("inspect misreported the effective configuration: %s", out)
+	}
+}

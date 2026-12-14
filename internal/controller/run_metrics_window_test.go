@@ -216,6 +216,58 @@ func TestSessionWindowSequenceGapsAndOutOfOrderRetries(t *testing.T) {
 	}
 }
 
+func TestSessionWindowSynchronizedDeadlineNanoseconds(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		latency, uncertainty  time.Duration
+		onTime, unknown, late int
+	}{
+		{"upper at deadline", 100 * time.Microsecond, 200 * time.Microsecond, 1, 0, 0},
+		{"upper one ns after", 100*time.Microsecond + 1, 200 * time.Microsecond, 0, 1, 0},
+		{"lower at deadline", 400 * time.Microsecond, 100 * time.Microsecond, 0, 1, 0},
+		{"lower one ns after", 400*time.Microsecond + 1, 100 * time.Microsecond, 0, 0, 1},
+		{"upper at zero", -100 * time.Microsecond, 100 * time.Microsecond, 1, 0, 0},
+		{"upper one ns before zero", -100*time.Microsecond - 1, 100 * time.Microsecond, 0, 1, 0},
+		{"zero uncertainty", 300 * time.Microsecond, 0, 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := windowDeliveredEvent("receiver", "session", 2, 10)
+			event.Timestamp = event.Timestamp.Add(tc.latency)
+			event.LatencyMS = float64(tc.latency) / float64(time.Millisecond)
+			event.Fields["latencyClockSynchronized"] = true
+			event.Fields["latencyUncertaintyMs"] = float64(tc.uncertainty) / float64(time.Millisecond)
+			events := windowEvents(windowStart("receiver", "session", 0, "topic"), event,
+				windowEvent("receiver", "session", 3, "measurement_checkpoint", 11))
+			events[1].Fields["deliveryWindow"] = "300us"
+			got := windowSummary(events, 30)
+			if got.ExpectedDeliveries != 1 || got.EligibleDeliveries != tc.onTime ||
+				got.UnknownDeliveries != tc.unknown || got.LateDeliveries != tc.late ||
+				got.MissedDeliveries != tc.late || got.InitialEligibleDeliveries != tc.onTime ||
+				got.InitialUnknownDeliveries != tc.unknown {
+				t.Fatalf("on-time/unknown/late=%d/%d/%d, want %d/%d/%d",
+					got.EligibleDeliveries, got.UnknownDeliveries, got.LateDeliveries, tc.onTime, tc.unknown, tc.late)
+			}
+		})
+	}
+}
+
+func TestSessionWindowSynchronizedDeadlineRequiresValidBound(t *testing.T) {
+	for _, uncertainty := range []any{nil, "missing", -1.0, json.Number("1e400")} {
+		event := windowDeliveredEvent("receiver", "session", 2, 11)
+		event.Fields["latencyClockSynchronized"] = true
+		if uncertainty != nil {
+			event.Fields["latencyUncertaintyMs"] = uncertainty
+		}
+		got := windowSummary(windowEvents(windowStart("receiver", "session", 0, "topic"), event,
+			windowEvent("receiver", "session", 3, "measurement_checkpoint", 22)), 30)
+		if got.EligibleDeliveries != 0 || got.UnknownDeliveries != 1 || got.InvalidLatencySamples != 1 ||
+			got.InitialUnknownDeliveries != 1 || got.LatencySamples != 0 {
+			t.Errorf("uncertainty %v: on-time/unknown/invalid=%d/%d/%d, want 0/1/1",
+				uncertainty, got.EligibleDeliveries, got.UnknownDeliveries, got.InvalidLatencySamples)
+		}
+	}
+}
+
 func TestSessionWindowNegativeOrderingRawLatencyAndDuplicates(t *testing.T) {
 	negative := windowDeliveredEvent("receiver", "session", 2, 9)
 	result := windowSummary(windowEvents(windowStart("receiver", "session", 0, "topic"), negative, windowEvent("receiver", "session", 3, "measurement_checkpoint", 22)), 30)

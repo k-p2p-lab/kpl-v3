@@ -120,7 +120,7 @@ func TestLegacyAnalysisWaitCancellationKeepsSharedJob(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.handleResultAnalysis(response, httptest.NewRequest(http.MethodGet, "/api/v1/experiments/legacy-source/analysis", nil).WithContext(ctx), "legacy-source")
+		s.handleResultAnalysis(t.Context(), response, httptest.NewRequest(http.MethodGet, "/api/v1/experiments/legacy-source/analysis", nil).WithContext(ctx), "legacy-source")
 	}()
 	t.Cleanup(cancel)
 	deadline := time.Now().Add(2 * time.Second)
@@ -164,7 +164,7 @@ func TestLegacyAnalysisCompletedCacheBypassesWaitingExperiment(t *testing.T) {
 	first, _ := s.analysisJobStatus("cached")
 	holdExecutionQueue(t, s)
 	response := httptest.NewRecorder()
-	s.handleResultAnalysis(response, httptest.NewRequest(http.MethodGet, "/api/v1/experiments/cached/analysis", nil), "cached")
+	s.handleResultAnalysis(t.Context(), response, httptest.NewRequest(http.MethodGet, "/api/v1/experiments/cached/analysis", nil), "cached")
 	var result resultAnalysis
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil || result.AnalysisID != first.ID || response.Header().Get("Content-Disposition") != "" {
 		t.Fatalf("legacy cached contract changed: %d %s", response.Code, response.Body)

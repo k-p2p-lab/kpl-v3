@@ -1,14 +1,17 @@
 package peer
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
@@ -24,6 +27,163 @@ type topologyConnectHookHost struct {
 
 func (h *topologyConnectHookHost) Connect(ctx context.Context, info corepeer.AddrInfo) error {
 	return h.connect(ctx, info)
+}
+
+func TestTopologyFirstDialsShareOneHeadStart(t *testing.T) {
+	a, b := newTopologyTestServer(t, "a"), newTopologyTestServer(t, "b")
+	if a.host.ID() > b.host.ID() {
+		a, b = b, a
+	}
+	synctest.Test(t, func(t *testing.T) {
+		check := func(ctx context.Context, from, to *Server, wantCalls int32, wait time.Duration, wantErr error) {
+			t.Helper()
+			var calls atomic.Int32
+			s := &Server{host: &topologyConnectHookHost{Host: from.host, connect: func(context.Context, corepeer.AddrInfo) error {
+				calls.Add(1)
+				return nil
+			}}}
+			// More than two batches of four dials must share the same window.
+			infos := make([]corepeer.AddrInfo, 9)
+			for i := range infos {
+				infos[i].ID = to.host.ID()
+			}
+			start := time.Now()
+			err := s.connectTopologyPeers(ctx, infos)
+			if !errors.Is(err, wantErr) || calls.Load() != wantCalls || time.Since(start) != wait {
+				t.Fatalf("calls=%d elapsed=%s error=%v, want %d after %s with %v", calls.Load(), time.Since(start), err, wantCalls, wait, wantErr)
+			}
+		}
+		check(t.Context(), a, b, 9, 0, nil)
+		check(t.Context(), b, a, 9, 20*time.Millisecond, nil)
+		short, stop := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		check(short, b, a, 9, 0, nil)
+		stop()
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(time.Millisecond, cancel)
+		check(ctx, b, a, 0, time.Millisecond, context.Canceled)
+	})
+}
+
+func TestTopologyFirstDialsDoNotQueueBehindWaitingNeighbors(t *testing.T) {
+	hosts := make([]corehost.Host, 6)
+	for i := range hosts {
+		hosts[i] = newConfigTestHost(t)
+	}
+	slices.SortFunc(hosts, func(a, b corehost.Host) int { return cmp.Compare(a.ID(), b.ID()) })
+	// Four neighbors get a head start. The last one expects us to dial first.
+	infos := make([]corepeer.AddrInfo, 0, 5)
+	for i, h := range hosts {
+		if i != 4 {
+			infos = append(infos, corepeer.AddrInfo{ID: h.ID()})
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		var calls atomic.Int32
+		s := &Server{host: &topologyConnectHookHost{Host: hosts[4], connect: func(ctx context.Context, info corepeer.AddrInfo) error {
+			calls.Add(1)
+			if info.ID == hosts[5].ID() {
+				select {
+				case <-time.After(40 * time.Millisecond):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			} else if time.Since(start) < 20*time.Millisecond {
+				t.Error("skipped the other endpoint's head start")
+			}
+			return nil
+		}}}
+		err := s.connectTopologyPeers(ctx, infos)
+		if err != nil || calls.Load() != 5 || time.Since(start) != 40*time.Millisecond {
+			t.Fatalf("mixed first dials: elapsed=%s calls=%d err=%v", time.Since(start), calls.Load(), err)
+		}
+	})
+}
+
+func TestTopologyPrepareReconnectsOnlyDroppedNeighbor(t *testing.T) {
+	s, stable := newTopologyTestServer(t, "target"), newTopologyTestServer(t, "stable")
+	dropped := newTopologyTestServer(t, "dropped")
+	// The first TCP connection vanishes before the neighbor subscribes
+	// to the requested topic. Use a second topic to synchronize both
+	// streams, so a pending NewStream cannot itself reopen the transport.
+	dropped.subs[0].Cancel()
+	other, err := dropped.pubsub.Join("connected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Subscribe(); err != nil {
+		t.Fatal(err)
+	}
+	original := s.host
+	var stableCalls, droppedConnections atomic.Int32
+	s.host = &topologyConnectHookHost{Host: original, connect: func(ctx context.Context, info corepeer.AddrInfo) error {
+		if info.ID == stable.host.ID() {
+			stableCalls.Add(1)
+			return original.Connect(ctx, info)
+		}
+		if err := original.Connect(ctx, info); err != nil {
+			return err
+		}
+		if droppedConnections.Add(1) == 1 {
+			for len(s.pubsub.ListPeers("connected")) == 0 || len(dropped.pubsub.ListPeers("topology-topic")) == 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Millisecond):
+				}
+			}
+			return original.Network().ClosePeer(info.ID)
+		}
+		_, err := dropped.topics["topology-topic"].Subscribe()
+		return err
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	request := topologyTestRequest(s, "prepare", dropped, stable)
+	w := topologyTestHTTP(t, ctx, s, request)
+	if w.Code != http.StatusOK || stableCalls.Load() != 1 || droppedConnections.Load() != 2 || s.meshFrozen.Load() {
+		t.Fatalf("prepare: status=%d stable=%d dropped=%d frozen=%t body=%s", w.Code, stableCalls.Load(), droppedConnections.Load(), s.meshFrozen.Load(), w.Body)
+	}
+	request.Stage = "apply"
+	if w = topologyTestHTTP(t, ctx, s, request); w.Code != http.StatusOK || !s.meshFrozen.Load() {
+		t.Fatalf("recovered plan did not apply: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestTopologyConnectOppositeDialsDesynchronizeRetries(t *testing.T) {
+	a, b := newTopologyTestServer(t, "a"), newTopologyTestServer(t, "b")
+	synctest.Test(t, func(t *testing.T) {
+		// A simultaneous open can fail at both endpoints and put both
+		// addresses into the same transport backoff window.
+		start := time.Now()
+		retry := func(local, remote *Server) time.Duration {
+			host := &topologyConnectHookHost{Host: local.host, connect: func(context.Context, corepeer.AddrInfo) error {
+				elapsed := time.Since(start)
+				switch {
+				case elapsed == 0:
+					return swarm.ErrAllDialsFailed
+				case elapsed < swarm.BackoffBase:
+					return swarm.ErrDialBackoff
+				default:
+					return nil
+				}
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if err := (&Server{host: host}).connectTopologyPeer(ctx, corepeer.AddrInfo{ID: remote.host.ID()}); err != nil {
+				t.Errorf("retry: %v", err)
+			}
+			return time.Since(start)
+		}
+		done := make(chan time.Duration, 1)
+		go func() { done <- retry(a, b) }()
+		reverse, forward := retry(b, a), <-done
+		if forward == reverse {
+			t.Fatalf("both peers retried at %s after transport backoff", forward)
+		}
+	})
 }
 
 func TestTopologyPrepareRecoversInitialDialBackoffWithoutFreezing(t *testing.T) {
@@ -221,18 +381,19 @@ func TestTopologyConnectPeersLimitsConcurrentDials(t *testing.T) {
 }
 
 func TestTopologyConnectPeersCancellationDoesNotDialQueuedNeighbors(t *testing.T) {
+	s := newTopologyTestServer(t, "target")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	entered := make(chan struct{}, 8)
 	var calls, active atomic.Int32
-	s := &Server{host: &topologyConnectHookHost{connect: func(ctx context.Context, _ corepeer.AddrInfo) error {
+	s.host = &topologyConnectHookHost{Host: s.host, connect: func(ctx context.Context, _ corepeer.AddrInfo) error {
 		calls.Add(1)
 		active.Add(1)
 		defer active.Add(-1)
 		entered <- struct{}{}
 		<-ctx.Done()
 		return ctx.Err()
-	}}}
+	}}
 	done := make(chan error, 1)
 	go func() { done <- s.connectTopologyPeers(ctx, make([]corepeer.AddrInfo, 8)) }()
 	for range 4 {

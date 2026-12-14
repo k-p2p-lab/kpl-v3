@@ -150,6 +150,10 @@ func TestRunProcessConcurrentResetHonorsWaitingRequestCancellation(t *testing.T)
 	case <-firstCtx.Done():
 		t.Fatal("the first real worker did not enter finalization")
 	}
+	var interrupted *runWorkerFailedError
+	if err := s.history.runWorkerFailure(runID); !errors.As(err, &interrupted) {
+		t.Fatalf("restart during a remote finish could acknowledge an unknown outcome: %v", err)
+	}
 	waitCtx, waitCancel := context.WithCancel(t.Context())
 	defer waitCancel()
 	second := make(chan error, 1)
@@ -182,7 +186,7 @@ func TestRunProcessConcurrentResetHonorsWaitingRequestCancellation(t *testing.T)
 		t.Fatal("canceling a second reset terminated the first worker's finalization")
 	default:
 	}
-	if err := s.runWorkerAdmissionReady("next-run"); !errors.Is(err, errRunResetPending) {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next-run"); !errors.Is(err, errRunResetPending) {
 		t.Fatalf("canceled reset waiter cleared the shared worker barrier: %v", err)
 	}
 	releaseOnce.Do(func() { close(release) })
@@ -193,6 +197,9 @@ func TestRunProcessConcurrentResetHonorsWaitingRequestCancellation(t *testing.T)
 		}
 	case <-firstCtx.Done():
 		t.Fatal("released original finalization did not finish")
+	}
+	if err := s.finishRunWorker(firstCtx, runID); err != nil {
+		t.Fatalf("repeating a successful finalization kept the interrupted outcome: %v", err)
 	}
 }
 
@@ -272,6 +279,13 @@ func testRunProcessResetRetryAfterReaping(t *testing.T, factory RunWorkerFactory
 	if err := s.finishRunWorker(ctx, runID); !errors.As(err, &pending) {
 		t.Fatalf("late ingress did not preserve the reset barrier: %v", err)
 	}
+	if expectedFailure != "" {
+		err := s.history.runWorkerFailure(runID)
+		var failed *runWorkerFailedError
+		if !errors.As(err, &failed) || !strings.Contains(err.Error(), expectedFailure) {
+			t.Fatalf("worker failure was not durable while waiting for late telemetry: %v", err)
+		}
+	}
 	if err := worker.process.Wait(); err != nil {
 		t.Fatalf("first reset did not gracefully reap its real worker: %v", err)
 	}
@@ -304,7 +318,7 @@ func testRunProcessResetRetryAfterReaping(t *testing.T, factory RunWorkerFactory
 	if _, err := s.proveRunReset(runID); err != nil {
 		t.Fatalf("reset retry did not restore the normal resource proof: %v", err)
 	}
-	if err := s.runWorkerAdmissionReady("next-run"); err != nil {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next-run"); err != nil {
 		t.Fatalf("confirmed reset still blocked the next Run: %v", err)
 	}
 }

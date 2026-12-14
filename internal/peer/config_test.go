@@ -162,6 +162,36 @@ func TestGossipSubOptionsPreserveResolvedDefaultsAndZeros(t *testing.T) {
 	}
 }
 
+func TestGossipSubExplicitZeroControlLimits(t *testing.T) {
+	spec, err := scenario.Parse([]byte(`version: 3
+name: zero control limits
+phases:
+  - action: join
+    group: workers
+    count: 1
+    node:
+      gossipsub:
+        params: {prunePeers: 0, opportunisticGraftPeers: 0, maxIHaveLength: 0, maxIDontWantLength: 0, iDontWantMessageTTL: 0}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := gossipSubOptions(spec.Phases[0].Node.GossipSub, discardEventTracer{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := pubsub.NewGossipSub(t.Context(), newConfigTestHost(t), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := gossipSubParams(t, ps)
+	for _, field := range []string{"PrunePeers", "OpportunisticGraftPeers", "MaxIHaveLength", "MaxIDontWantLength", "IDontWantMessageTTL"} {
+		if got := params.FieldByName(field).Int(); got != 0 {
+			t.Errorf("%s = %d, want explicit zero", field, got)
+		}
+	}
+}
+
 func TestDHTOptionsDistinguishPrefixAndProtocolOverride(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -270,7 +300,6 @@ func TestStartPubSubSeparatesRandomNetworkSizeAndDegree(t *testing.T) {
 	config.GossipSub.TopicMode = "publish"
 
 	oldDegree := pubsub.RandomSubD
-	t.Cleanup(func() { pubsub.RandomSubD = oldDegree })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	server := &Server{
@@ -282,8 +311,8 @@ func TestStartPubSubSeparatesRandomNetworkSizeAndDegree(t *testing.T) {
 	if err := server.startPubSub(ctx); err != nil {
 		t.Fatalf("start randomsub: %v", err)
 	}
-	if pubsub.RandomSubD != degree {
-		t.Fatalf("randomsub degree = %d, want %d", pubsub.RandomSubD, degree)
+	if pubsub.RandomSubD != oldDegree {
+		t.Fatalf("starting one RandomSub peer changed the process default from %d to %d", oldDegree, pubsub.RandomSubD)
 	}
 	router := reflect.ValueOf(server.pubsub).Elem().FieldByName("rt").Elem()
 	if router.Kind() == reflect.Pointer {
@@ -291,6 +320,9 @@ func TestStartPubSubSeparatesRandomNetworkSizeAndDegree(t *testing.T) {
 	}
 	if got := int(router.FieldByName("size").Int()); got != networkSize {
 		t.Fatalf("randomsub network size = %d, want %d", got, networkSize)
+	}
+	if got := router.FieldByName("degree"); !got.IsValid() || int(got.Int()) != degree {
+		t.Fatalf("randomsub degree = %v, want %d", got, degree)
 	}
 }
 
@@ -320,8 +352,13 @@ func TestConnectionLimitDoesNotImplicitlyEnableSoftConnectionManager(t *testing.
 	if err := applied.Apply(options...); err != nil {
 		t.Fatalf("apply host options: %v", err)
 	}
+	if applied.ResourceManager == nil {
+		t.Fatal("missing hard connection limit")
+	}
+	defer applied.ResourceManager.Close()
+	// Check KPL's options before libp2p.New supplies its default manager.
 	if applied.ConnManager != nil {
-		t.Fatal("hard connectionLimit unexpectedly installed a soft connection manager")
+		t.Fatal("hard connectionLimit unexpectedly overrode the default connection manager")
 	}
 }
 

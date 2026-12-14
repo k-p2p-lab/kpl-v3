@@ -92,11 +92,8 @@ func (s *Server) flushSpoolEventsLocked(ctx context.Context) {
 // The byte budget is unchanged, but small events can fill it instead of being
 // cut off at 250 records and forcing extra Controller fsync/round trips.
 func (spool *telemetrySpool) marshalPrefix(agentID string) ([]byte, int, error) {
-	if spool.cleanup != nil {
-		if err := spool.removeSegment(spool.cleanup); err != nil {
-			return nil, 0, err
-		}
-		spool.cleanup = nil
+	if err := spool.finishCleanup(); err != nil {
+		return nil, 0, err
 	}
 	agent, err := json.Marshal(agentID)
 	if err != nil {

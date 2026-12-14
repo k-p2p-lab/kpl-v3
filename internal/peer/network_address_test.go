@@ -10,11 +10,84 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/multiformats/go-multiaddr"
 )
+
+type trackedListenResources struct {
+	network.NullResourceManager
+	closed atomic.Bool
+}
+
+func (r *trackedListenResources) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func TestListeningHostClosesResourcesOnBindFailure(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	address := multiaddr.StringCast(fmt.Sprintf("/ip4/127.0.0.1/tcp/%d", listener.Addr().(*net.TCPAddr).Port))
+	options, err := hostOptions(model.NodeConfig{}.WithDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resources := new(trackedListenResources)
+	h, err := newListeningHost(address, append(options, libp2p.ResourceManager(resources))...)
+	if h != nil {
+		_ = h.Close()
+		t.Fatal("created a host on an occupied port")
+	}
+	if err == nil || !resources.closed.Load() {
+		t.Fatalf("listen failure did not release the host: err=%v closed=%v", err, resources.closed.Load())
+	}
+}
+
+func TestListeningHostPreservesRelayAndSingleTCPListener(t *testing.T) {
+	on, off := true, false
+	for _, test := range []struct {
+		name  string
+		relay *bool
+		want  bool
+	}{{"default", nil, true}, {"enabled", &on, true}, {"disabled", &off, false}} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := model.NodeConfig{Libp2p: model.Libp2pConfig{Relay: test.relay}}.WithDefaults()
+			options, err := hostOptions(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := newListeningHost(multiaddr.StringCast("/ip4/127.0.0.1/tcp/0"), options...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			addresses := h.Network().ListenAddresses()
+			tcp, relay := 0, false
+			for _, a := range addresses {
+				switch {
+				case a.String() == "/p2p-circuit":
+					relay = true
+				case strings.HasPrefix(a.String(), "/ip4/127.0.0.1/tcp/"):
+					tcp++
+				default:
+					t.Fatalf("unexpected listener %s", a)
+				}
+			}
+			if tcp != 1 || relay != test.want {
+				t.Fatalf("unexpected listener set: %v", addresses)
+			}
+		})
+	}
+}
 
 func TestDockerP2PUsesAgentRouteAndPreservesExplicitListen(t *testing.T) {
 	for _, test := range []struct {

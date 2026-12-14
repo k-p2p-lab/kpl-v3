@@ -81,7 +81,7 @@ func (s *Server) fenceExperimentNetwork(ctx context.Context, request model.Exper
 		return err
 	}
 	if s.config.RunWorkerFactory != nil {
-		if err := s.runWorkerAdmissionReady(request.RunID); err != nil {
+		if err := s.runWorkerAdmissionReady(ctx, request.RunID); err != nil {
 			return err
 		}
 	}

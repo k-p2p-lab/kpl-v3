@@ -273,6 +273,7 @@ func (b *runWorkerBroker) commitObservationStage(ctx context.Context, stage *wor
 }
 
 type observationAppendFile interface {
+	io.ReaderAt
 	io.Writer
 	io.Seeker
 	Sync() error
@@ -280,6 +281,13 @@ type observationAppendFile interface {
 }
 
 func appendObservationBytes(ctx context.Context, target observationAppendFile, source io.Reader, offset, size int64) (resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	separate, err := needsLogSeparator(target, offset)
+	if err != nil {
+		return err
+	}
 	if _, err := target.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
@@ -290,6 +298,13 @@ func appendObservationBytes(ctx context.Context, target observationAppendFile, s
 			resultErr = errors.Join(resultErr, target.Truncate(offset), target.Sync())
 		}
 	}()
+	if separate {
+		if n, err := target.Write([]byte{'\n'}); err != nil {
+			return err
+		} else if n != 1 {
+			return io.ErrShortWrite
+		}
+	}
 	buffer := make([]byte, 64<<10)
 	remaining := size
 	for remaining > 0 {

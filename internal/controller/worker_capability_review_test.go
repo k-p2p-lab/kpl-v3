@@ -170,7 +170,7 @@ func TestRunWorkerDrainRequiresRawInstanceCapabilityAfterAcknowledgement(t *test
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), budget)
 			defer cancel()
-			err := s.drainAgentTelemetry(ctx, "run", registered)
+			err := s.drainAgentTelemetry(ctx, "run", registered, false)
 			if mode == "valid" || mode == "legacy-owner" {
 				if err != nil || drains.Load() != 1 {
 					t.Fatalf("valid acknowledgement rejected: drains=%d err=%v", drains.Load(), err)

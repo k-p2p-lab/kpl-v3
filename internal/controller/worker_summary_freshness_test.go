@@ -187,6 +187,91 @@ func TestRetiredSummaryRestartDetectsStaleEventRevisionEvenWithCurrentSource(t *
 	}
 }
 
+func TestRetiredSummaryAllowsDeduplicationAcrossEventCounters(t *testing.T) {
+	s, id, summary := summaryFreshnessFixture(t, time.Time{})
+	summary.Metrics.Published = 3
+	summary.CountersComplete = false
+	root, err := os.OpenRoot(filepath.Join(s.config.DataDir, currentRunsDirectory, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = writeAnalysisJSON(root, workerSummaryFile, summary)
+	root.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(ServerConfig{DataDir: s.config.DataDir, RunWorkers: true}, nil)
+	if err := restarted.loadWorkerSummaries(); err != nil || restarted.state.summaryDirty[id] {
+		t.Fatalf("deduplicated publications forced an extra replay: %v", err)
+	}
+}
+
+func TestRetiredSummaryRestartRepairsRecountedPrefix(t *testing.T) {
+	for _, kind := range []string{"deliver", "duplicate", "publish"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newControllerWorkerFixture(t)
+			s := f.server
+			const id = "recounted-prefix"
+			run, _ := resultFixture(t, s, id, "completed", time.Now().UTC())
+			s.state.experiments[id] = run
+			// Before the interrupted replay fix a prefix could be counted
+			// twice even with a matching cursor and event revision. The parent
+			// counts each committed event independently, across all Agents.
+			for _, agent := range []string{"a", "b"} {
+				event := model.TraceEvent{RunID: id, Type: kind, NodeID: agent, Topic: "topic"}
+				if err := s.state.appendEvents(model.EventBatch{AgentID: agent, Events: []model.TraceEvent{event}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.computeWorkerSummary(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			correct, err := s.state.readWorkerSummary(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := correct
+			previous.Retired = true
+			previous.CountersComplete = false
+			switch kind {
+			case "deliver":
+				previous.Metrics.Delivered++
+			case "duplicate":
+				previous.Metrics.Duplicates++
+			case "publish":
+				previous.Metrics.Published++
+			}
+			root, err := os.OpenRoot(filepath.Join(s.config.DataDir, currentRunsDirectory, id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = writeAnalysisJSON(root, workerSummaryFile, previous)
+			root.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted := New(ServerConfig{DataDir: s.config.DataDir, RunWorkers: true}, nil)
+			restarted.workerCommand = s.workerCommand
+			if err := restarted.loadWorkerSummaries(); err != nil {
+				t.Fatal(err)
+			}
+			if !restarted.state.summaryDirty[id] {
+				t.Fatal("restart accepted more observations than committed event counters")
+			}
+			if err := restarted.refreshRunMetricSummary(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			got, err := restarted.state.readWorkerSummary(id)
+			if err != nil || !got.Retired || !got.CountersComplete || !reflect.DeepEqual(got.Metrics, correct.Metrics) {
+				t.Fatalf("reconstructed summary: %+v, err=%v", got, err)
+			}
+			if err := restarted.loadWorkerSummaries(); err != nil || restarted.state.summaryDirty[id] {
+				t.Fatalf("repaired summary still needs replay: %v", err)
+			}
+		})
+	}
+}
+
 func TestRetiredSummaryFailedRebasePreservesPreviousArtifact(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("filesystem write permissions cannot fail under root")

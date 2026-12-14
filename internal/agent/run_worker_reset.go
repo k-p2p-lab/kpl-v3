@@ -34,7 +34,7 @@ type runResetProof struct {
 	NetworkBound        bool   `json:"networkBound"`
 }
 
-func (s *Server) runWorkerAdmissionReady(id string) error {
+func (s *Server) runWorkerAdmissionReady(ctx context.Context, id string) error {
 	s.runWorkersMu.Lock()
 	if s.runWorkers[id] != nil {
 		s.runWorkersMu.Unlock()
@@ -45,7 +45,9 @@ func (s *Server) runWorkerAdmissionReady(id string) error {
 	if other {
 		return errRunResetPending
 	}
-	s.eventsMu.Lock()
+	if err := s.eventsMu.LockContext(ctx); err != nil {
+		return err
+	}
 	dirty := false
 	if s.spool != nil {
 		for _, record := range s.spool.records {

@@ -1,11 +1,11 @@
 package pubsub
 
 import (
+	"maps"
+	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
-
-	"github.com/libp2p/go-libp2p-pubsub/timecache"
 )
 
 // Blacklist is an interface for peer blacklisting.
@@ -14,12 +14,30 @@ type Blacklist interface {
 	Contains(peer.ID) bool
 }
 
-// MapBlacklist is a blacklist implementation using a perfect map
+// MapBlacklist is a plain map for callers that serialize access themselves.
+// Use NewMapBlacklist when sharing a blacklist with PubSub.
 type MapBlacklist map[peer.ID]struct{}
 
-// NewMapBlacklist creates a new MapBlacklist
+type lockedMapBlacklist struct {
+	mu      sync.RWMutex
+	entries MapBlacklist
+}
+
+// NewMapBlacklist creates a map-backed blacklist safe for concurrent use.
 func NewMapBlacklist() Blacklist {
-	return MapBlacklist(make(map[peer.ID]struct{}))
+	return &lockedMapBlacklist{entries: make(MapBlacklist)}
+}
+
+func (b *lockedMapBlacklist) Add(p peer.ID) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.entries.Add(p)
+}
+
+func (b *lockedMapBlacklist) Contains(p peer.ID) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.entries.Contains(p)
 }
 
 func (b MapBlacklist) Add(p peer.ID) bool {
@@ -32,27 +50,50 @@ func (b MapBlacklist) Contains(p peer.ID) bool {
 	return ok
 }
 
-// TimeCachedBlacklist is a blacklist implementation using a time cache
+// TimeCachedBlacklist expires entries relative to their first insertion.
 type TimeCachedBlacklist struct {
-	tc timecache.TimeCache
+	mu        sync.Mutex
+	entries   map[peer.ID]time.Time
+	ttl       time.Duration
+	nextSweep time.Time
 }
 
-// NewTimeCachedBlacklist creates a new TimeCachedBlacklist with the given expiry duration
+// NewTimeCachedBlacklist creates a concurrent blacklist with the given expiry.
 func NewTimeCachedBlacklist(expiry time.Duration) (Blacklist, error) {
-	b := &TimeCachedBlacklist{tc: timecache.NewTimeCache(expiry)}
-	return b, nil
+	return &TimeCachedBlacklist{entries: make(map[peer.ID]time.Time), ttl: expiry}, nil
 }
 
-// Add returns a bool saying whether Add of peer was successful
-func (b *TimeCachedBlacklist) Add(p peer.ID) bool {
-	s := p.String()
-	if b.tc.Has(s) {
+// The public Blacklist interface has no shutdown hook. Sweep other expired
+// entries on access instead of retaining a cleanup goroutine per blacklist.
+func (b *TimeCachedBlacklist) containsLocked(p peer.ID, now time.Time) bool {
+	if !now.Before(b.nextSweep) {
+		b.nextSweep = now.Add(time.Minute)
+		maps.DeleteFunc(b.entries, func(_ peer.ID, until time.Time) bool {
+			return !now.Before(until)
+		})
+	}
+	until, ok := b.entries[p]
+	if ok && !now.Before(until) {
+		delete(b.entries, p)
 		return false
 	}
-	b.tc.Add(s)
+	return ok
+}
+
+// Add reports whether this insertion started a new expiry period.
+func (b *TimeCachedBlacklist) Add(p peer.ID) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	if b.containsLocked(p, now) {
+		return false
+	}
+	b.entries[p] = now.Add(b.ttl)
 	return true
 }
 
 func (b *TimeCachedBlacklist) Contains(p peer.ID) bool {
-	return b.tc.Has(p.String())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.containsLocked(p, time.Now())
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -83,6 +84,11 @@ type validation struct {
 
 	// this is the number of synchronous validation workers
 	validateWorkers int
+
+	// Workers can emit duplicate or rejection traces after the router exits.
+	// Each asynchronous validation keeps its worker's completion fence alive.
+	tracePending atomic.Int64
+	tracesDone   chan struct{}
 }
 
 // validation requests
@@ -133,8 +139,46 @@ func newValidation() *validation {
 func (v *validation) Start(p *PubSub) {
 	v.p = p
 	v.tracer = p.tracer
+	v.tracesDone = make(chan struct{})
+	v.tracePending.Store(int64(v.validateWorkers))
 	for i := 0; i < v.validateWorkers; i++ {
 		go v.validateWorker()
+	}
+}
+
+func (v *validation) finishTraceWork() {
+	if v.tracePending.Add(-1) == 0 && v.tracesDone != nil {
+		close(v.tracesDone)
+	}
+}
+
+// WaitForMessageTraces waits for routing and remote validation callbacks
+// after PubSub cancellation. The caller owns synchronous local publications.
+// A deadline stops only this wait, so callers may wait again.
+func (p *PubSub) WaitForMessageTraces(ctx context.Context) error {
+	if p.ctx.Err() == nil {
+		return fmt.Errorf("cancel PubSub before draining message traces")
+	}
+	if err := waitForTraceCompletion(ctx, p.processLoopDone); err != nil || p.val == nil {
+		return err
+	}
+	return waitForTraceCompletion(ctx, p.val.tracesDone)
+}
+
+func waitForTraceCompletion(ctx context.Context, done <-chan struct{}) error {
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -280,9 +324,13 @@ func (v *validation) getValidators(msg *Message) []*validatorImpl {
 
 // validateWorker is an active goroutine performing inline validation
 func (v *validation) validateWorker() {
+	defer v.finishTraceWork()
 	for {
 		select {
 		case req := <-v.validateQ:
+			if v.p.ctx.Err() != nil {
+				return
+			}
 			if req.afterInboundPolicy {
 				v.validateAfterInboundPolicy(req.vals, req.src, req.msg, false)
 			} else {
@@ -379,7 +427,11 @@ loop:
 	if len(async) > 0 {
 		select {
 		case v.validateThrottle <- struct{}{}:
+			// Only a live validation worker schedules asynchronous work.
+			// Count it before that worker can finish on cancellation.
+			v.tracePending.Add(1)
 			go func() {
+				defer v.finishTraceWork()
 				v.doValidateTopic(async, src, msg, result)
 				<-v.validateThrottle
 			}()
@@ -581,6 +633,9 @@ func WithValidateQueueSize(n int) Option {
 // goroutines across all topics. The default is 8192.
 func WithValidateThrottle(n int) Option {
 	return func(ps *PubSub) error {
+		if n < 0 {
+			return fmt.Errorf("validation throttle cannot be negative")
+		}
 		ps.val.validateThrottle = make(chan struct{}, n)
 		return nil
 	}

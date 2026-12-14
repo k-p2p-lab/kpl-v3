@@ -10,7 +10,6 @@ import argparse
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import json
 import os
 import re
 import shlex
@@ -68,17 +67,6 @@ def read_cases(file: Path):
     return rows
 
 
-def finished(out: Path):
-    required = ('manifest.json', 'hop_quality.csv', 'hop_timing.csv', 'message_summary.csv')
-    if not all((out / x).is_file() for x in required):
-        return False
-    try:
-        info = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
-        return isinstance(info, dict) and info.get('tool') == 'kpl_path_extract' and info.get('version') == '1.1.0-nas'
-    except (ValueError, OSError):
-        return False
-
-
 def available_cpus():
     try:
         return max(1, len(os.sched_getaffinity(0)))
@@ -94,10 +82,10 @@ def concurrency(jobs, workers, total):
     return jobs, workers
 
 
-def command(args, row, extractor, src, dst, work_root, workers):
+def command(args, row, extractor, src, dst, work_root, workers, check_existing=False):
     cmd = (['sudo', '-n', 'python3'] if args.sudo else [args.python]) + [
         str(extractor), str(src),
-        '--label', row['label'], '--out', str(dst), '--workers', str(workers),
+        '--run-id', row['run_id'], '--label', row['label'], '--out', str(dst), '--workers', str(workers),
     ]
     if row['degree']:
         cmd += ['--degree', row['degree']]
@@ -111,7 +99,9 @@ def command(args, row, extractor, src, dst, work_root, workers):
         cmd += ['--no-rpc']
     if work_root:
         cmd += ['--work-dir', str(work_root)]
-    if args.list_sources:
+    if check_existing:
+        cmd += ['--check-existing']
+    elif args.list_sources:
         cmd += ['--list-sources']
     else:
         lock = args.write_lock or args.out.expanduser().resolve() / '.kpl-write.lock'
@@ -126,6 +116,7 @@ class ActiveRun:
     log_path: Path
     log: BinaryIO
     offset: int
+    checking_existing: bool
 
 
 def process_group_options():
@@ -240,7 +231,7 @@ def main(argv=None):
             stopped = signum
 
     def reap_completed():
-        nonlocal done, errors
+        nonlocal done, skipped, errors
         for run in active[:]:
             status = run.process.poll()
             if status is None:
@@ -255,6 +246,9 @@ def main(argv=None):
             if status:
                 errors += 1
                 print(f'{run.name} ERROR: exit status {status}; log: {run.log_path}', flush=True)
+            elif run.checking_existing:
+                skipped += 1
+                print(f'{run.name} SKIP: previous extraction matches current inputs and settings', flush=True)
             else:
                 done += 1
                 print(f'{run.name} OK; log: {run.log_path}', flush=True)
@@ -278,14 +272,11 @@ def main(argv=None):
                 rid, label = row['run_id'], row['label']
                 src, dst = nas_root / rid, out_root / label / rid
                 name = f'[{next_index}/{total}] {label} {rid}'
-                if finished(dst) and not args.list_sources:
-                    skipped += 1
-                    print(f'{name} SKIP: extraction completed previously', flush=True)
-                    continue
                 try:
                     if not src.is_dir():
                         raise ValueError(f'NAS Run directory does not exist: {src}')
-                    if dst.exists() and not args.list_sources and (not dst.is_dir() or any(dst.iterdir())):
+                    check_existing = not args.list_sources and (dst / 'manifest.json').is_file()
+                    if dst.exists() and not args.list_sources and not check_existing and (not dst.is_dir() or any(dst.iterdir())):
                         raise ValueError(f'partial or older extraction at {dst}; rename/delete this output directory manually')
                     if args.sudo:
                         # Authenticate in the foreground; children must never prompt concurrently.
@@ -301,13 +292,13 @@ def main(argv=None):
                         log.write(f'\n--- {datetime.now(timezone.utc).isoformat()} {name} ---\n'.encode())
                         log.flush()
                         offset = log.tell()
-                        cmd = command(args, row, extractor, src, dst, work_root, workers)
+                        cmd = command(args, row, extractor, src, dst, work_root, workers, check_existing)
                         process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log,
                                                    stderr=subprocess.STDOUT, **process_group_options())
                     except BaseException:
                         log.close()
                         raise
-                    active.append(ActiveRun(process, name, log_path, log, offset))
+                    active.append(ActiveRun(process, name, log_path, log, offset, check_existing))
                     print(f'{name} START; log: {log_path}', flush=True)
                 except (OSError, ValueError) as exc:
                     errors += 1

@@ -59,10 +59,11 @@
   for (const key of Object.keys(labels)) labels[key] = metricTitle(labels[key]);
   const graphKeys = Object.keys(labels).slice(0, 14);
   const value = (a, key) => {
-    if (key === "bandwidth_sent")
-      return a.metrics?.bandwidth?.sentBytes ?? null;
-    if (key === "bandwidth_received")
-      return a.metrics?.bandwidth?.receivedBytes ?? null;
+    if (key === "bandwidth_sent" || key === "bandwidth_received") {
+      const bandwidth = a.metrics?.bandwidth;
+      if (!bandwidth || bandwidth.samples === 0) return null;
+      return bandwidth[key === "bandwidth_sent" ? "sentBytes" : "receivedBytes"] ?? null;
+    }
     if (key === "df" || key === "location" || key === "scale")
       return a.research?.degreeFit?.[key] ?? null;
     if (key === "inverse_df") {

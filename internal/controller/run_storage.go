@@ -131,6 +131,37 @@ func localRunEntries(root *os.Root) ([]os.DirEntry, error) {
 	return dir.ReadDir(-1)
 }
 
+// A complete last JSONL row may omit its final LF. Keep the old bytes intact
+// and supply the separator only when another row actually follows.
+func needsLogSeparator(r io.ReaderAt, size int64) (bool, error) {
+	if size == 0 {
+		return false, nil
+	}
+	var last [1]byte
+	if _, err := r.ReadAt(last[:], size-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
+}
+
+// Direct writers hold persistMu and open the active local log in append mode.
+func appendLogRows(file *os.File, before int64, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	separate, err := needsLogSeparator(file, before)
+	if err != nil {
+		return err
+	}
+	if separate {
+		data = append([]byte{'\n'}, data...)
+	}
+	if _, err := file.Write(data); err != nil {
+		return errors.Join(err, file.Truncate(before))
+	}
+	return nil
+}
+
 // Called under persistMu. Returned remote placeholders are opened only AFTER
 // releasing it, so a stalled NAS can never hold up ingestion or phase changes.
 func captureRunSource(root *os.Root, manifest runArchiveManifestData, name string) (resultFile, error) {

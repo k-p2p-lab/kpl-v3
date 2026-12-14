@@ -138,8 +138,11 @@ func (d *discover) pollTimer() {
 
 func (d *discover) requestDiscovery() {
 	for t := range d.p.myTopics {
+		if d.p.ctx.Err() != nil {
+			return
+		}
 		if !d.p.rt.EnoughPeers(t, 0) {
-			d.discoverQ <- &discoverReq{topic: t, done: make(chan struct{}, 1)}
+			d.Discover(t)
 		}
 	}
 }
@@ -235,63 +238,72 @@ func (d *discover) Discover(topic string, opts ...discovery.Option) {
 		return
 	}
 
-	d.discoverQ <- &discoverReq{topic, opts, make(chan struct{}, 1)}
+	select {
+	case d.discoverQ <- &discoverReq{topic, opts, make(chan struct{}, 1)}:
+	case <-d.p.ctx.Done():
+	}
 }
 
-// Bootstrap attempts to bootstrap to a given topic. Returns true if bootstrapped successfully, false otherwise.
-func (d *discover) Bootstrap(ctx context.Context, topic string, ready RouterReady, opts ...discovery.Option) bool {
-	if d.discovery == nil {
-		return true
-	}
-
-	t := time.NewTimer(time.Hour)
-	if !t.Stop() {
-		<-t.C
-	}
-	defer t.Stop()
-
+// waitForReady runs readiness callbacks on the router's event loop. Only
+// a successful check may allow the publication to enter local validation.
+func (p *PubSub) waitForReady(ctx context.Context, topic string, ready RouterReady) error {
 	for {
-		// Check if ready for publishing
-		bootstrapped := make(chan bool, 1)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		var ok bool
+		var err error
+		checked := make(chan struct{})
 		select {
-		case d.p.eval <- func() {
-			done, _ := ready(d.p.rt, topic)
-			bootstrapped <- done
+		case p.eval <- func() {
+			ok, err = ready(p.rt, topic)
+			close(checked)
 		}:
-			if <-bootstrapped {
-				return true
+			<-checked
+		case <-p.ctx.Done():
+			return p.ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		if ok {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		case <-d.p.ctx.Done():
-			return false
-		case <-ctx.Done():
-			return false
+			return p.ctx.Err()
 		}
 
-		// If not ready discover more peers
-		disc := &discoverReq{topic, opts, make(chan struct{}, 1)}
-		select {
-		case d.discoverQ <- disc:
-		case <-d.p.ctx.Done():
-			return false
-		case <-ctx.Done():
-			return false
+		delay := 200 * time.Millisecond
+		if p.disc.discovery != nil {
+			req := &discoverReq{topic: topic, done: make(chan struct{}, 1)}
+			select {
+			case p.disc.discoverQ <- req:
+			case <-p.ctx.Done():
+				return p.ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case <-req.done:
+			case <-p.ctx.Done():
+				return p.ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			delay = 100 * time.Millisecond
 		}
 
 		select {
-		case <-disc.done:
-		case <-d.p.ctx.Done():
-			return false
+		case <-time.After(delay):
+		case <-p.ctx.Done():
+			return p.ctx.Err()
 		case <-ctx.Done():
-			return false
-		}
-
-		t.Reset(time.Millisecond * 100)
-		select {
-		case <-t.C:
-		case <-d.p.ctx.Done():
-			return false
-		case <-ctx.Done():
-			return false
+			return ctx.Err()
 		}
 	}
 }

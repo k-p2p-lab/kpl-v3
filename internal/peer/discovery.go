@@ -38,9 +38,8 @@ type discoveryTopicPlan struct {
 }
 
 type discoveryDialResult struct {
-	peerID corepeer.ID
-	topics []string
-	err    error
+	plans []int
+	err   error
 }
 
 // selectDiscoveryPeers uses rendezvous hashing so registry response order does
@@ -95,7 +94,8 @@ func selectDiscoveryPeers(requesterNodeID, topic string, candidates []bootstrapN
 	rank(subscribers)
 	rank(others)
 
-	selected := make([]bootstrapNode, 0, limit)
+	// A configured discovery limit can exceed the entire registry.
+	selected := make([]bootstrapNode, 0, min(limit, len(deduplicated)))
 	for _, group := range [][]rankedDiscoveryPeer{subscribers, others} {
 		for _, candidate := range group {
 			if len(selected) == limit {
@@ -159,6 +159,9 @@ func (s *Server) discoveryLoop(ctx context.Context) {
 }
 
 func (s *Server) connectDiscoveryRound(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	// Runtime schedules change the router's degree bounds without restarting
 	// the Peer. Capture the last applied profile once per round so discovery
 	// follows that target, while a prepare-only update has no effect.
@@ -174,16 +177,30 @@ func (s *Server) connectDiscoveryRound(ctx context.Context) {
 		return
 	}
 	topics := uniqueDiscoveryTopics(config.GossipSub.Topics)
-	if len(topics) == 0 {
+	// Skip full topics before fetching their entire registry. Recheck
+	// deficits once all responses arrive, as connections can change.
+	plans := make([]discoveryTopicPlan, 0, len(topics))
+	for _, topic := range topics {
+		if ctx.Err() != nil {
+			return
+		}
+		if s.pubsub == nil || len(s.pubsub.ListPeers(topic)) < target {
+			plans = append(plans, discoveryTopicPlan{topic: topic})
+		}
+	}
+	if len(plans) == 0 {
 		return
 	}
 
-	results := make([][]bootstrapNode, len(topics))
 	var fetches sync.WaitGroup
-	for index, topic := range topics {
+	for index := range plans {
+		if ctx.Err() != nil {
+			break
+		}
 		fetches.Add(1)
 		go func() {
 			defer fetches.Done()
+			topic := plans[index].topic
 			requestCtx, cancel := context.WithTimeout(ctx, discoveryRequestLimit)
 			defer cancel()
 			candidates, err := s.fetchDiscoveryPeers(requestCtx, topic)
@@ -193,7 +210,7 @@ func (s *Server) connectDiscoveryRound(ctx context.Context) {
 				}
 				return
 			}
-			results[index] = candidates
+			plans[index].candidates = candidates
 		}()
 	}
 	fetches.Wait()
@@ -201,22 +218,22 @@ func (s *Server) connectDiscoveryRound(ctx context.Context) {
 		return
 	}
 
-	plans := make([]discoveryTopicPlan, 0, len(topics))
+	pending := plans[:0]
 	required := 0
-	for index, topic := range topics {
-		needed := target
-		if s.pubsub != nil {
-			needed -= len(s.pubsub.ListPeers(topic))
+	for _, plan := range plans {
+		if ctx.Err() != nil {
+			return
 		}
-		if needed <= 0 {
+		plan.needed = target
+		if s.pubsub != nil {
+			plan.needed -= len(s.pubsub.ListPeers(plan.topic))
+		}
+		if plan.needed <= 0 || len(plan.candidates) == 0 {
 			continue
 		}
-		plans = append(plans, discoveryTopicPlan{
-			topic:      topic,
-			needed:     needed,
-			candidates: selectDiscoveryPeers(s.config.Node.ID, topic, results[index], len(results[index])),
-		})
-		required += needed
+		plan.candidates = selectDiscoveryPeers(s.config.Node.ID, plan.topic, plan.candidates, len(plan.candidates))
+		pending = append(pending, plan)
+		required += plan.needed
 	}
 	if required == 0 {
 		return
@@ -229,7 +246,7 @@ func (s *Server) connectDiscoveryRound(ctx context.Context) {
 	s.pruneDiscoveryFailures(now)
 	dialCtx, cancel := context.WithTimeout(ctx, discoveryRequestLimit)
 	defer cancel()
-	connectDiscoveryCandidates(dialCtx, plans, budget, func(peerID corepeer.ID) bool {
+	connectDiscoveryCandidates(dialCtx, pending, budget, func(peerID corepeer.ID) bool {
 		if s.host.Network().Connectedness(peerID) == corenetwork.Connected {
 			s.clearDiscoveryFailure(peerID)
 			return true
@@ -273,87 +290,86 @@ func discoveryConnectionBudget(limit *int, current, required int) int {
 // successful new transports consume a topic's deficit or the hard-cap budget;
 // a failed dial therefore advances to the next rendezvous-ranked candidate.
 func connectDiscoveryCandidates(ctx context.Context, plans []discoveryTopicPlan, budget int, connected func(corepeer.ID) bool, connect func(context.Context, corepeer.AddrInfo) error) {
-	if budget <= 0 || len(plans) == 0 {
+	if budget <= 0 || len(plans) == 0 || ctx.Err() != nil {
 		return
 	}
-	planIndex := make(map[string]int, len(plans))
-	peerTopics := make(map[corepeer.ID]map[string]struct{})
-	resultCapacity := 0
+	// One transport can satisfy several topic deficits. Keep all matching
+	// plans, including those provisionally covered by a different dial.
+	remaining := make(map[corepeer.ID][]int)
 	for index := range plans {
-		planIndex[plans[index].topic] = index
-		resultCapacity += len(plans[index].candidates)
 		for _, candidate := range plans[index].candidates {
+			if ctx.Err() != nil {
+				return
+			}
 			info, err := addrInfo(candidate)
 			if err != nil {
 				continue
 			}
-			if peerTopics[info.ID] == nil {
-				peerTopics[info.ID] = make(map[string]struct{})
+			covered := remaining[info.ID]
+			if len(covered) == 0 || covered[len(covered)-1] != index {
+				remaining[info.ID] = append(covered, index)
 			}
-			peerTopics[info.ID][plans[index].topic] = struct{}{}
 		}
 	}
-	if resultCapacity == 0 {
+	if len(remaining) == 0 {
 		return
 	}
 
-	results := make(chan discoveryDialResult, resultCapacity)
-	attempted := make(map[corepeer.ID]struct{}, resultCapacity)
-	reserved := make(map[string]int, len(plans))
+	// Every outstanding dial must be able to report after the round ends.
+	results := make(chan discoveryDialResult, min(budget, len(remaining)))
+	reserved := make([]int, len(plans))
 	cursor := 0
-	nextCandidate := func() (corepeer.AddrInfo, []string, bool) {
+	nextCandidate := func() (corepeer.AddrInfo, []int) {
 		for checked := 0; checked < len(plans); checked++ {
 			index := (cursor + checked) % len(plans)
 			plan := &plans[index]
-			if plan.needed <= reserved[plan.topic] {
+			if plan.needed <= reserved[index] {
 				continue
 			}
 			for plan.next < len(plan.candidates) {
+				if ctx.Err() != nil {
+					return corepeer.AddrInfo{}, nil
+				}
 				candidate := plan.candidates[plan.next]
 				plan.next++
 				info, err := addrInfo(candidate)
 				if err != nil {
 					continue
 				}
-				if _, exists := attempted[info.ID]; exists {
+				covered, ok := remaining[info.ID]
+				if !ok {
 					continue
 				}
-				attempted[info.ID] = struct{}{}
+				delete(remaining, info.ID)
 				if connected != nil && connected(info.ID) {
 					continue
 				}
-				covered := make([]string, 0, len(peerTopics[info.ID]))
-				for topic := range peerTopics[info.ID] {
-					other := &plans[planIndex[topic]]
-					if other.needed > reserved[topic] {
-						covered = append(covered, topic)
-					}
-				}
-				if len(covered) == 0 {
-					continue
-				}
-				sort.Strings(covered)
-				for _, topic := range covered {
-					reserved[topic]++
+				for _, i := range covered {
+					reserved[i]++
 				}
 				cursor = (index + 1) % len(plans)
-				return info, covered, true
+				return info, covered
 			}
 		}
-		return corepeer.AddrInfo{}, nil, false
+		return corepeer.AddrInfo{}, nil
 	}
 
 	successes := 0
 	inFlight := 0
 	for successes < budget {
 		for inFlight < budget-successes {
-			info, covered, ok := nextCandidate()
-			if !ok {
+			info, covered := nextCandidate()
+			if ctx.Err() != nil {
+				return
+			}
+			if len(covered) == 0 {
 				break
 			}
 			inFlight++
 			go func() {
-				results <- discoveryDialResult{peerID: info.ID, topics: covered, err: connect(ctx, info)}
+				if ctx.Err() == nil {
+					results <- discoveryDialResult{plans: covered, err: connect(ctx, info)}
+				}
 			}()
 		}
 		if inFlight == 0 {
@@ -364,18 +380,14 @@ func connectDiscoveryCandidates(ctx context.Context, plans []discoveryTopicPlan,
 			return
 		case result := <-results:
 			inFlight--
-			for _, topic := range result.topics {
-				reserved[topic]--
-			}
-			if result.err != nil {
-				continue
-			}
-			successes++
-			for _, topic := range result.topics {
-				plan := &plans[planIndex[topic]]
-				if plan.needed > 0 {
-					plan.needed--
+			for _, i := range result.plans {
+				reserved[i]--
+				if result.err == nil && plans[i].needed > 0 {
+					plans[i].needed--
 				}
+			}
+			if result.err == nil {
+				successes++
 			}
 		}
 	}

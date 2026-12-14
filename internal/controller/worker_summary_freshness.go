@@ -41,6 +41,29 @@ func eventInputAt(root *os.Root, id string) (string, int64, error) {
 	return eventRevisionOf([]resultFile{events}), events.size, nil
 }
 
+// A canceled replay in an older worker could count a prefix twice while
+// still reporting the final file revision. Committed event counters are
+// independent upper bounds. Deduplication can make the metrics smaller.
+func (summary runWorkerSummary) countersCoverMetrics() bool {
+	var published, delivered, duplicates float64
+	for _, row := range summary.Counters {
+		if row.Family != "events" || len(row.Labels) != 4 {
+			continue
+		}
+		switch row.Labels[2] {
+		case "publish":
+			published += row.Value
+		case "deliver":
+			delivered += row.Value
+		case "duplicate":
+			duplicates += row.Value
+		}
+	}
+	return published >= float64(summary.Metrics.Published) &&
+		delivered >= float64(summary.Metrics.Delivered) &&
+		duplicates >= float64(summary.Metrics.Duplicates)
+}
+
 // Caller holds persistMu, serializing the event check, metadata revision and
 // atomic summary replacement with every accepted append. A legacy summary or a
 // due delivery window still requires calculation by an isolated worker.
@@ -72,10 +95,7 @@ func (s *state) rebaseRetiredWorkerSummaryLocked(id string, now time.Time) (bool
 	if !summary.Retired || summary.EventRevision == "" || !summary.EventsComplete || !summary.NextRefreshAt.IsZero() && !now.Before(summary.NextRefreshAt) {
 		return false, nil
 	}
-	// Publications imply event counters. A previous cold retirement could
-	// erase those counters without changing the source binding; replay that
-	// Run through the normal isolated correction instead of accepting it.
-	if summary.Metrics.Published > 0 && len(summary.Counters) == 0 {
+	if !summary.countersCoverMetrics() {
 		return false, nil
 	}
 	events, size, err := eventInputAt(root, id)

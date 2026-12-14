@@ -21,6 +21,41 @@ import (
 var historyNodesBucket = []byte("nodes-v1")
 var historyMetaBucket = []byte("kpl-history")
 
+// Confirmed success clears the finalization receipt. A failure remains until
+// cleanup of the historical attempt explicitly acknowledges it.
+func workerFailureKey(runID string) []byte {
+	hash := sha256.Sum256([]byte(runID))
+	return append([]byte("worker-failure:"), hash[:]...)
+}
+
+func (h *agentHistory) runWorkerFailure(runID string) error {
+	db, err := h.store()
+	if err != nil {
+		return err
+	}
+	return db.View(func(tx *bolt.Tx) error {
+		if message := tx.Bucket(historyMetaBucket).Get(workerFailureKey(runID)); message != nil {
+			return &runWorkerFailedError{errors.New(string(message))}
+		}
+		return nil
+	})
+}
+
+func (h *agentHistory) setRunWorkerFailure(runID string, failure error) error {
+	db, err := h.store()
+	if err != nil {
+		return err
+	}
+	return db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(historyMetaBucket)
+		key := workerFailureKey(runID)
+		if failure == nil {
+			return bucket.Delete(key)
+		}
+		return bucket.Put(key, []byte(fmt.Sprintf("%.512s", failure.Error())))
+	})
+}
+
 // Open lazily after the Agent has bound its unique ports. A duplicate process
 // must not migrate storage used by an older Agent before detecting that conflict.
 func (h *agentHistory) store() (*bolt.DB, error) {

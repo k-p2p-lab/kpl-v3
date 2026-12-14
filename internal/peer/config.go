@@ -34,18 +34,19 @@ func hostOptions(config model.NodeConfig) ([]libp2p.Option, error) {
 	if config.Libp2p.NATPortMap != nil && *config.Libp2p.NATPortMap {
 		options = append(options, libp2p.NATPortMap())
 	}
-	if config.Libp2p.Relay != nil {
-		if *config.Libp2p.Relay {
-			options = append(options, libp2p.EnableRelay())
-		} else {
-			options = append(options, libp2p.DisableRelay())
-		}
+	// NoListenAddrs disables implicit relay support. Preserve libp2p's
+	// normal enabled default when the scenario omits this setting.
+	if relay := config.Libp2p.Relay; relay == nil || *relay {
+		options = append(options, libp2p.EnableRelay())
+	} else {
+		options = append(options, libp2p.DisableRelay())
 	}
 	if config.Libp2p.RelayService != nil && *config.Libp2p.RelayService {
 		options = append(options, libp2p.EnableRelayService())
 	}
 
 	cmConfig := config.Libp2p.ConnectionManager
+	var cm *connmgr.BasicConnMgr
 	if cmConfig != nil {
 		var managerOptions []connmgr.Option
 		if cmConfig.GracePeriod != "" {
@@ -55,11 +56,12 @@ func hostOptions(config model.NodeConfig) ([]libp2p.Option, error) {
 			}
 			managerOptions = append(managerOptions, connmgr.WithGracePeriod(grace))
 		}
-		manager, err := connmgr.NewConnManager(cmConfig.LowWater, cmConfig.HighWater, managerOptions...)
+		var err error
+		cm, err = connmgr.NewConnManager(cmConfig.LowWater, cmConfig.HighWater, managerOptions...)
 		if err != nil {
 			return nil, fmt.Errorf("create connection manager: %w", err)
 		}
-		options = append(options, libp2p.ConnectionManager(manager))
+		options = append(options, libp2p.ConnectionManager(cm))
 	}
 	if config.Libp2p.ConnectionLimit != nil && *config.Libp2p.ConnectionLimit > 0 {
 		limits := rcmgr.PartialLimitConfig{
@@ -67,6 +69,9 @@ func hostOptions(config model.NodeConfig) ([]libp2p.Option, error) {
 		}
 		manager, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.Build(rcmgr.DefaultLimits.AutoScale())))
 		if err != nil {
+			if cm != nil {
+				_ = cm.Close()
+			}
 			return nil, fmt.Errorf("create resource manager: %w", err)
 		}
 		options = append(options, libp2p.ResourceManager(manager))

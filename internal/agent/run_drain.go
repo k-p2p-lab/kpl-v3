@@ -16,36 +16,28 @@ func (e *runLogsPendingError) Error() string {
 }
 func (e *runLogsPendingError) Unwrap() error { return e.cause }
 
+// An acknowledgment can arrive just as the drain deadline expires. Report
+// the final count if we can read it immediately. Otherwise return the context
+// error without inventing a backlog or blocking past the caller's deadline.
+func (s *Server) lockDrainSnapshot(ctx context.Context) error {
+	if s.eventsMu.TryLock() {
+		return nil
+	}
+	return s.eventsMu.LockContext(ctx)
+}
+
 // Other experiments may keep producing telemetry. Wait only for this run's
 // queued and in-flight evidence, after its producers have stopped.
 func (s *Server) drainRunEvents(ctx context.Context, id string) error {
 	for {
-		s.eventsMu.Lock()
-		remaining := s.inFlightRuns[id]
-		for _, event := range s.events {
-			if event.RunID == id {
-				remaining++
-			}
+		if err := s.lockDrainSnapshot(ctx); err != nil {
+			return fmt.Errorf("check Run telemetry backlog: %w", err)
 		}
-		if s.spool != nil {
-			remaining = 0
-			for _, record := range s.spool.records {
-				if record.runID == id {
-					remaining++
-				}
-			}
-		}
-		for _, event := range s.terminations {
-			if event.RunID == id {
-				remaining++
-			}
-		}
+		remaining := s.remainingRunEventsLocked(id)
+		spoolErr := s.spoolError
 		s.eventsMu.Unlock()
 		if remaining == 0 {
-			s.eventsMu.Lock()
-			err := s.spoolError
-			s.eventsMu.Unlock()
-			return err
+			return spoolErr
 		}
 		if err := ctx.Err(); err != nil {
 			return &runLogsPendingError{remaining: remaining, cause: err}

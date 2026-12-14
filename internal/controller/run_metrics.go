@@ -89,13 +89,16 @@ func (a *runMetricAccumulator) compactLegacyWindowIndex() {
 type gossipSubControlKey struct{ agentID, direction, controlType string }
 
 func eventIdentity(event model.TraceEvent) string {
+	// Session coordinates and explicit event IDs are separate namespaces.
+	// Byte length frames the node even if an identifier contains a separator.
+	// For session keys the final colon precedes an unsigned decimal number.
 	if event.SessionID != "" && event.Sequence > 0 {
-		return fmt.Sprintf("%s\x00session:%s:%d", event.NodeID, event.SessionID, event.Sequence)
+		return fmt.Sprintf("s%d:%s%s:%d", len(event.NodeID), event.NodeID, event.SessionID, event.Sequence)
 	}
 	if event.EventID == "" {
 		return ""
 	}
-	return event.NodeID + "\x00" + event.EventID
+	return fmt.Sprintf("e%d:%s%s", len(event.NodeID), event.NodeID, event.EventID)
 }
 
 func (a *runMetricAccumulator) hasEvent(event model.TraceEvent) bool {
@@ -215,9 +218,8 @@ func (a *runMetricAccumulator) observeLocked(event model.TraceEvent) bool {
 		latencyUncertaintyMS, _ := numericEventField(event.Fields, "latencyUncertaintyMs")
 		var detail *deliveryResearch
 		if a.research != nil {
-			basis, _ := event.Fields["clockBasis"].(string)
 			wireID, _ := event.Fields["pubsubMessageId"].(string)
-			detail = &deliveryResearch{wireID: wireID, peer: event.PeerID, from: event.RemotePeerID, synchronized: basis == "controller-offset-v1"}
+			detail = &deliveryResearch{wireID: wireID, peer: event.PeerID, from: event.RemotePeerID, clock: researchClockOf(event)}
 		}
 		message.deliveries[event.NodeID] = deliveryMetric{
 			research:  detail,

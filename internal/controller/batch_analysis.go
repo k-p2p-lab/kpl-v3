@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
@@ -194,7 +195,10 @@ func (s *Server) allBatchMembers(ctx context.Context, id string) ([]savedResult,
 			if !entry.IsDir() || !validResultID(entry.Name()) {
 				continue
 			}
-			member, err := s.readSavedResult(root, entry.Name())
+			member, err := s.readSavedResultContext(ctx, root, entry.Name())
+			if err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if err == nil && member.BatchID == id {
 				members = append(members, member)
 			}
@@ -267,9 +271,11 @@ func (s *Server) startBatchAnalysis(ctx context.Context, id string, refresh bool
 }
 
 func (s *Server) startBatchAnalysisExpected(ctx context.Context, id string, refresh bool, expectation *analysisExpectation) (batchAnalysisStatus, error) {
-	s.cancelMu.Lock()
+	if err := contextlock.Lock(ctx, &s.cancelMu); err != nil {
+		return batchAnalysisStatus{}, err
+	}
 	defer s.cancelMu.Unlock()
-	if s.shuttingDown || ctx.Err() != nil {
+	if s.queueStoppingLocked() {
 		return batchAnalysisStatus{}, errors.New("Controller is shutting down")
 	}
 	members, err := s.allBatchMembers(ctx, id)
@@ -283,7 +289,9 @@ func (s *Server) startBatchAnalysisExpected(ctx context.Context, id string, refr
 	if len(selected) == 0 && !pending {
 		return batchAnalysisStatus{}, errNoCompletedBatchRuns
 	}
-	s.analysisJobMu.Lock()
+	if err := contextlock.Lock(ctx, &s.analysisJobMu); err != nil {
+		return batchAnalysisStatus{}, err
+	}
 	defer s.analysisJobMu.Unlock()
 	existing, err := s.loadBatchAnalysis(id)
 	if err != nil {
@@ -321,6 +329,9 @@ func (s *Server) startBatchAnalysisExpected(ctx context.Context, id string, refr
 	for _, run := range selected {
 		status.RunIDs = append(status.RunIDs, run.ID)
 	}
+	if err := ctx.Err(); err != nil {
+		return batchAnalysisStatus{}, err
+	}
 	if err := s.persistBatchAnalysis(status); err != nil {
 		return batchAnalysisStatus{}, err
 	}
@@ -339,11 +350,10 @@ func (s *Server) startBatchAnalysisExpected(ctx context.Context, id string, refr
 
 // Re-read after the slot is granted. The batch may have changed since admission.
 func (s *Server) prepareBatchAnalysisJob(ctx context.Context, job *batchAnalysisJob) ([]savedResult, []savedResult, int, error) {
-	s.cancelMu.Lock()
-	defer s.cancelMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := contextlock.Lock(ctx, &s.cancelMu); err != nil {
 		return nil, nil, 0, err
 	}
+	defer s.cancelMu.Unlock()
 	members, err := s.allBatchMembers(ctx, job.status.BatchID)
 	if err != nil {
 		return nil, nil, 0, err
@@ -358,7 +368,9 @@ func (s *Server) prepareBatchAnalysisJob(ctx context.Context, job *batchAnalysis
 	if len(selected) == 0 {
 		return nil, nil, 0, errNoCompletedBatchRuns
 	}
-	s.analysisJobMu.Lock()
+	if err := contextlock.Lock(ctx, &s.analysisJobMu); err != nil {
+		return nil, nil, 0, err
+	}
 	defer s.analysisJobMu.Unlock()
 	if s.batchAnalysisJobs[job.status.BatchID] != job {
 		return nil, nil, 0, context.Canceled

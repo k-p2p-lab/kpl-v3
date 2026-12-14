@@ -16,6 +16,54 @@ import (
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
+func TestTelemetryQueueWaitsHonorCancellationBeforeOwnership(t *testing.T) {
+	for _, action := range []string{"run", "all", "flush", "admit", "network"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &Server{config: Config{Capacity: 1, RunWorkerFactory: agentRunProcessFactory()}}
+				s.eventsMu.Lock()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					switch action {
+					case "run":
+						done <- s.drainRunEvents(ctx, "run")
+					case "all":
+						done <- s.drainEvents(ctx)
+					case "flush":
+						s.flushEvents(ctx)
+						done <- ctx.Err()
+					case "admit":
+						err := s.lockAdmission(ctx, model.CreateNodeRequest{ID: "p", RunID: "run"})
+						if err == nil {
+							s.mu.Unlock()
+						}
+						done <- err
+					case "network":
+						done <- s.fenceExperimentNetwork(ctx, model.ExperimentNetworkRequest{RunID: "run", Epoch: "n", RequestedAt: time.Now()})
+					}
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					s.eventsMu.Unlock()
+					var pending *runLogsPendingError
+					if !errors.Is(err, context.Canceled) || errors.As(err, &pending) {
+						t.Fatalf("unobserved queue reported a definitive result: %v", err)
+					}
+				default:
+					s.eventsMu.Unlock()
+					<-done
+					t.Fatal("canceled operation still waiting for unrelated telemetry storage")
+				}
+			})
+		})
+	}
+}
+
 func TestRunDrainPendingResponsePreservesUnacknowledgedEvidence(t *testing.T) {
 	for _, durable := range []bool{false, true} {
 		name := "memory"

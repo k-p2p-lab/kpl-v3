@@ -137,11 +137,14 @@ func (s *state) recordAnalysisObservation(runID string, now time.Time, contexts 
 		return nil
 	}
 	path := filepath.Join(s.dataDir, currentRunsDirectory, safeName(runID), "observations.jsonl")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("open observations: %w", err)
 	}
-	_, writeErr := file.Write(append(data, '\n'))
+	info, writeErr := file.Stat()
+	if writeErr == nil {
+		writeErr = appendLogRows(file, info.Size(), append(data, '\n'))
+	}
 	closeErr := file.Close()
 	if writeErr != nil {
 		return writeErr

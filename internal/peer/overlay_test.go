@@ -22,7 +22,7 @@ import (
 )
 
 func TestMeshSnapshotFollowsRouterCallbacksDespiteTelemetryLoss(t *testing.T) {
-	s := &Server{telemetry: &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan model.TraceEvent)}}
+	s := &Server{telemetry: &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan *model.TraceEvent)}}
 	s.mesh.configure(true)
 	tracer := &messageTracer{server: s}
 	first, second := corepeer.ID("first"), corepeer.ID("second")
@@ -176,7 +176,7 @@ func TestNonGossipAndDisabledPubSubHaveNoMesh(t *testing.T) {
 					config.GossipSub.RandomNetworkSize = &size
 				}
 			}
-			s := &Server{config: model.PeerProcessConfig{NodeConfig: config}, host: newConfigTestHost(t), topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{events: make(chan model.TraceEvent, 20)}}
+			s := &Server{config: model.PeerProcessConfig{NodeConfig: config}, host: newConfigTestHost(t), topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{events: make(chan *model.TraceEvent, 20)}}
 			defer s.Close()
 			if router != "disabled" {
 				if err := s.startPubSub(ctx); err != nil {
@@ -206,7 +206,7 @@ func TestActualGossipMeshTracksLeaveAndDisconnectWithoutPublishing(t *testing.T)
 		config := model.NodeConfig{GossipSub: model.GossipSubConfig{Topics: []string{"a", "b"}}}.WithDefaults()
 		disabled := false
 		config.GossipSub.AllowPublish = &disabled
-		s := &Server{config: model.PeerProcessConfig{Node: model.Node{ID: id, RunID: "run"}, NodeConfig: config}, host: host, topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: model.Node{ID: id, RunID: "run"}, events: make(chan model.TraceEvent)}}
+		s := &Server{config: model.PeerProcessConfig{Node: model.Node{ID: id, RunID: "run"}, NodeConfig: config}, host: host, topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: model.Node{ID: id, RunID: "run"}, events: make(chan *model.TraceEvent)}}
 		t.Cleanup(s.Close)
 		if err := s.startPubSub(ctx); err != nil {
 			t.Fatal(err)

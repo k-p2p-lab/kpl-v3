@@ -95,11 +95,20 @@ func (d Distribution) Sample(r *rand.Rand) time.Duration {
 		value = durationFromNanoseconds(r.ExpFloat64() * float64(mean))
 	case "poisson":
 		mean, _ := time.ParseDuration(d.Mean)
-		value = durationFromSeconds(float64(SamplePoisson(r, mean.Seconds())))
+		seconds := SamplePoisson(r, mean.Seconds())
+		if seconds > math.MaxInt64/int64(time.Second) {
+			value = time.Duration(math.MaxInt64)
+		} else {
+			value = time.Duration(seconds) * time.Second
+		}
 	case "normal":
 		mean, _ := time.ParseDuration(d.Mean)
 		sigma, _ := time.ParseDuration(d.Sigma)
-		value = durationFromNanoseconds(float64(mean) + r.NormFloat64()*float64(sigma))
+		value = mean
+		// Consume the same draw even for zero sigma, preserving subsequent seeded samples.
+		if offset := r.NormFloat64() * float64(sigma); offset != 0 {
+			value = durationFromNanoseconds(float64(mean) + offset)
+		}
 	case "pareto":
 		xm, _ := time.ParseDuration(d.XM)
 		u := math.Max(r.Float64(), math.SmallestNonzeroFloat64)

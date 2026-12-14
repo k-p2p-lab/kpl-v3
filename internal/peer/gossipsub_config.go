@@ -14,6 +14,9 @@ func gossipSubOptions(config model.GossipSubConfig, tracer pubsub.EventTracer, s
 		return nil, err
 	}
 	options = append(options, pubsub.WithEventTracer(tracer))
+	if config.Router == "randomsub" && config.RandomDegree != nil {
+		options = append(options, pubsub.WithRandomSubDegree(*config.RandomDegree))
+	}
 	if config.MeshFreeze != nil && *config.MeshFreeze {
 		options = append(options, pubsub.WithMeshFreeze())
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -92,7 +91,6 @@ func (t *Topic) EventHandler(opts ...TopicEventHandlerOpt) (*TopicEventHandler, 
 
 	h := &TopicEventHandler{
 		topic: t,
-		err:   nil,
 
 		evtLog:   make(map[peer.ID]EventType),
 		evtLogCh: make(chan struct{}, 1),
@@ -274,43 +272,8 @@ func (t *Topic) Publish(ctx context.Context, data []byte, opts ...PubOpt) error 
 	}
 
 	if pub.ready != nil {
-		if t.p.disc.discovery != nil {
-			t.p.disc.Bootstrap(ctx, t.topic, pub.ready)
-		} else {
-			// TODO: we could likely do better than polling every 200ms.
-			// For example, block this goroutine on a channel,
-			// and check again whenever events tell us that the number of
-			// peers has increased.
-			var ticker *time.Ticker
-		readyLoop:
-			for {
-				// Check if ready for publishing.
-				// Similar to what disc.Bootstrap does.
-				res := make(chan bool, 1)
-				select {
-				case t.p.eval <- func() {
-					done, _ := pub.ready(t.p.rt, t.topic)
-					res <- done
-				}:
-					if <-res {
-						break readyLoop
-					}
-				case <-t.p.ctx.Done():
-					return t.p.ctx.Err()
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-				if ticker == nil {
-					ticker = time.NewTicker(200 * time.Millisecond)
-					defer ticker.Stop()
-				}
-
-				select {
-				case <-ticker.C:
-				case <-ctx.Done():
-					return fmt.Errorf("router is not ready: %w", ctx.Err())
-				}
-			}
+		if err := t.p.waitForReady(ctx, t.topic, pub.ready); err != nil {
+			return err
 		}
 	}
 
@@ -318,7 +281,8 @@ func (t *Topic) Publish(ctx context.Context, data []byte, opts ...PubOpt) error 
 }
 
 // WithReadiness returns a publishing option for only publishing when the router is ready.
-// This option is not useful unless PubSub is also using WithDiscovery
+// A failed check aborts publication. WithDiscovery also requests more peers
+// between checks while the router is waiting.
 func WithReadiness(ready RouterReady) PubOpt {
 	return func(pub *PublishOptions) error {
 		pub.ready = ready
@@ -406,7 +370,6 @@ const (
 // TopicEventHandler is used to manage topic specific events. No Subscription is required to receive events.
 type TopicEventHandler struct {
 	topic *Topic
-	err   error
 
 	evtLogMx sync.Mutex
 	evtLog   map[peer.ID]EventType
@@ -423,11 +386,9 @@ type PeerEvent struct {
 // Cancel closes the topic event handler
 func (t *TopicEventHandler) Cancel() {
 	topic := t.topic
-	t.err = fmt.Errorf("topic event handler cancelled by calling handler.Cancel()")
-
 	topic.evtHandlerMux.Lock()
 	delete(topic.evtHandlers, t)
-	t.topic.evtHandlerMux.Unlock()
+	topic.evtHandlerMux.Unlock()
 }
 
 func (t *TopicEventHandler) sendNotification(evt PeerEvent) {

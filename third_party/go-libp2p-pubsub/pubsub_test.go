@@ -14,7 +14,12 @@ func getDefaultHosts(t *testing.T, n int) []host.Host {
 	var out []host.Host
 
 	for i := 0; i < n; i++ {
-		h, err := libp2p.New(libp2p.ResourceManager(&network.NullResourceManager{}))
+		// Exercise the TCP transport used by KPL. Default listeners also
+		// advertise QUIC and can select it for local test connections.
+		h, err := libp2p.New(
+			libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+			libp2p.ResourceManager(&network.NullResourceManager{}),
+		)
 		if err != nil {
 			t.Fatal(err)
 		}

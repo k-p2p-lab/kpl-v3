@@ -25,7 +25,7 @@ func publicationTestServer(t *testing.T) (*Server, context.Context) {
 	t.Cleanup(cancel)
 	node := model.Node{ID: "node", RunID: "run"}
 	config := model.NodeConfig{GossipSub: model.GossipSubConfig{Topics: []string{"topic-b", "topic-a"}}}.WithDefaults()
-	server := &Server{config: model.PeerProcessConfig{Node: node, NodeConfig: config}, host: newConfigTestHost(t), topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: node, events: make(chan model.TraceEvent, 100)}}
+	server := &Server{config: model.PeerProcessConfig{Node: node, NodeConfig: config}, host: newConfigTestHost(t), topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: node, events: make(chan *model.TraceEvent, 100)}}
 	if err := server.startPubSub(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +418,7 @@ func TestPublishCohortPreservesUnknownAndExplicitEmpty(t *testing.T) {
 				select {
 				case next := <-server.telemetry.events:
 					if next.Type == "publish" {
-						event = next
+						event = *next
 					}
 				default:
 					if event.Type == "" {

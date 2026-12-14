@@ -20,6 +20,93 @@ import (
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
+func TestControllerTelemetryRejectsRepeatedEnvelopeFieldsBeforeJournal(t *testing.T) {
+	for _, workers := range []bool{false, true} {
+		s := New(ServerConfig{DataDir: t.TempDir(), RunWorkers: workers}, nil)
+		body := `{"events":[{"runId":"a","eventId":"first"}],"events":[{"runId":"b","eventId":"second"}]}`
+		w := httptest.NewRecorder()
+		s.handleEventBatch(w, httptest.NewRequest(http.MethodPost, "/api/v1/events/batch", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("workers=%t: ambiguous batch returned HTTP %d", workers, w.Code)
+		}
+		for _, id := range []string{"a", "b"} {
+			if _, err := os.Stat(filepath.Join(s.config.DataDir, currentRunsDirectory, id, "events.jsonl")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("workers=%t: unexpected journal for %s, err=%v", workers, id, err)
+			}
+		}
+	}
+}
+
+func TestControllerTelemetryPreservesExactFieldsInJournal(t *testing.T) {
+	for _, workers := range []bool{false, true} {
+		t.Run(fmt.Sprintf("workers=%t", workers), func(t *testing.T) {
+			s := New(ServerConfig{DataDir: t.TempDir(), RunWorkers: workers}, nil)
+			post := func(fields string) int {
+				body := `{"events":[{"eventId":"p","runId":"exact","type":"profile_config_applied","fields":` + fields + `}]}`
+				w := httptest.NewRecorder()
+				s.handleEventBatch(w, httptest.NewRequest(http.MethodPost, "/api/v1/events/batch", strings.NewReader(body)))
+				return w.Code
+			}
+			if code := post(`{"a":[{"b":1e400}]}`); code != http.StatusBadRequest {
+				t.Fatalf("unreadable event admitted with status %d", code)
+			}
+			const fields = `{"nested":[-9007199254740993,18446744073709551615],"revision":9007199254740993}`
+			if code := post(fields); code != http.StatusNoContent {
+				t.Fatalf("event rejected with status %d", code)
+			}
+			data, err := os.ReadFile(filepath.Join(s.config.DataDir, currentRunsDirectory, "exact", "events.jsonl"))
+			if err != nil || !bytes.Contains(data, []byte(fields)) {
+				t.Fatalf("event log changed numeric fields: %s err=%v", data, err)
+			}
+		})
+	}
+}
+
+func TestControllerTelemetrySeparatesSessionAndEventIDs(t *testing.T) {
+	first := journalTestEvent("separate", 7)
+	legacy := first
+	legacy.SessionID, legacy.Sequence, legacy.EventID = "", 0, "session:session:7"
+	left, right := legacy, legacy
+	left.NodeID, left.EventID = "peer\x00x", "y"
+	right.EventID = "x\x00y"
+	for _, workers := range []bool{false, true} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("workers=%t/reverse=%t", workers, reverse), func(t *testing.T) {
+				s := New(ServerConfig{DataDir: t.TempDir(), RunWorkers: workers}, nil)
+				events := []model.TraceEvent{first, legacy, left, right}
+				if reverse {
+					events[0], events[1] = legacy, first
+					events[2], events[3] = right, left
+				}
+				retry := first
+				retry.EventID = "other-event-id"
+				encoded, err := json.Marshal(model.EventBatch{Events: append(events, retry, legacy, left, right)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for attempt := 1; attempt <= 2; attempt++ {
+					w := httptest.NewRecorder()
+					s.handleEventBatch(w, httptest.NewRequest(http.MethodPost, "/api/v1/events/batch", bytes.NewReader(encoded)))
+					if w.Code != http.StatusNoContent {
+						t.Fatalf("HTTP %d: %v", w.Code, w.Body)
+					}
+					got := readJournalEvents(t, s.config.DataDir, first.RunID)
+					if len(got) != len(events) {
+						t.Fatalf("attempt %d acknowledged %d distinct records but persisted %d", attempt, len(events), len(got))
+					}
+					for i, event := range got {
+						want := events[i]
+						if event.NodeID != want.NodeID || event.EventID != want.EventID ||
+							event.SessionID != want.SessionID || event.Sequence != want.Sequence {
+							t.Fatalf("wrong identity at %d: %+v", i, event)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 type telemetryCommitBodyProbe struct {
 	io.ReadCloser
 	remaining int64
@@ -75,9 +162,23 @@ func telemetryCancellationWait(t *testing.T, message string, ready func() bool) 
 // HTTP context. A timed-out sender retains the same IDs and can retry without
 // consuming both decoded-request slots or marking valid saved data incomplete.
 func TestTelemetryCanceledCommitWaitReleasesAdmissionWithoutChangingRun(t *testing.T) {
-	s := New(ServerConfig{DataDir: t.TempDir(), RunWorkers: true}, nil)
+	for _, mode := range []string{"journal", "controller", "metrics-reader"} {
+		t.Run(mode, func(t *testing.T) {
+			testTelemetryCanceledCommitWait(t, mode)
+		})
+	}
+}
+
+func testTelemetryCanceledCommitWait(t *testing.T, mode string) {
+	s := New(ServerConfig{DataDir: t.TempDir(), RunWorkers: mode == "journal"}, nil)
 	const id = "canceled-telemetry-admission"
 	before := telemetryCancellationRun(t, s, id)
+	var blocker sync.Locker = &s.state.persistMu
+	if mode == "metrics-reader" {
+		accumulator := newLiveRunMetricAccumulator()
+		s.state.runMetrics[id] = accumulator
+		blocker = accumulator.dataMu.RLocker()
+	}
 	revision := s.state.resultsRevision.Load()
 	watcher, unsubscribe := s.state.subscribe()
 	defer unsubscribe()
@@ -104,9 +205,9 @@ func TestTelemetryCanceledCommitWaitReleasesAdmissionWithoutChangingRun(t *testi
 		defer func() { finished <- reply.status }()
 		s.handleEventBatch(reply, r)
 	}))
-	s.state.persistMu.Lock()
+	blocker.Lock()
 	var unlock sync.Once
-	defer func() { unlock.Do(s.state.persistMu.Unlock); server.Close() }()
+	defer func() { unlock.Do(blocker.Unlock); server.Close() }()
 	payloads := make([][]byte, 2)
 	clients := make(chan error, 2)
 	for i := range 2 {
@@ -189,7 +290,7 @@ func TestTelemetryCanceledCommitWaitReleasesAdmissionWithoutChangingRun(t *testi
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("available decoder rejected a valid request: %d", response.StatusCode)
 	}
-	unlock.Do(s.state.persistMu.Unlock)
+	unlock.Do(blocker.Unlock)
 	var retries sync.WaitGroup
 	retryErrors := make(chan error, 4)
 	for range 2 {

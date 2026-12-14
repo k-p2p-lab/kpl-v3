@@ -59,11 +59,12 @@ func (s *Server) runDockerProcess(ctx context.Context, proc *process, config []b
 	}, hooks...)
 	if err != nil {
 		var cleanupErr error
-		if errors.Is(err, errDockerCleanup) {
-			cleanupErr = err
+		var failure *dockerCreateFailure
+		if errors.As(err, &failure) {
+			err, cleanupErr = failure.start, failure.cleanup
 			s.mu.Lock()
 			proc.containerID = id
-			proc.createUncertain = errors.Is(err, errDockerCreateUncertain)
+			proc.createUncertain = errors.Is(cleanupErr, errDockerCreateUncertain)
 			s.mu.Unlock()
 		}
 		s.finishProcess(node.ID, proc, fmt.Errorf("create peer container: %w", err), cleanupErr)
@@ -96,7 +97,6 @@ func (s *Server) runDockerProcess(ctx context.Context, proc *process, config []b
 	cleanupErr := s.docker.remove(cleanupCtx, id)
 	cleanupCancel()
 	if cleanupErr != nil {
-		cleanupErr = fmt.Errorf("remove peer container %s: %w", id, cleanupErr)
 		s.logger.Error("peer container cleanup failed", "node", node.ID, "container", id, "error", cleanupErr)
 	}
 	s.finishProcess(node.ID, proc, err, cleanupErr)

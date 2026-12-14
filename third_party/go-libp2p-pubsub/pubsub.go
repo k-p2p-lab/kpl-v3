@@ -109,11 +109,10 @@ type PubSub struct {
 	newPeersMx     sync.Mutex
 	newPeersPend   map[peer.ID]struct{}
 
-	// a notification channel for new outoging peer streams
-	newPeerStream chan network.Stream
-
-	// a notification channel for errors opening new peer streams
-	newPeerError chan peer.ID
+	// The event loop tracks outbound stream attempts. A true value means
+	// another identification arrived during the attempt.
+	opening       map[peer.ID]bool
+	newPeerStream chan peerStreamResult
 
 	// a notification channel for when our peers die
 	peerDead       chan struct{}
@@ -278,8 +277,8 @@ func NewPubSub(ctx context.Context, h host.Host, rt PubSubRouter, opts ...Option
 		incoming:              make(chan *RPC, 32),
 		newPeers:              make(chan struct{}, 1),
 		newPeersPend:          make(map[peer.ID]struct{}),
-		newPeerStream:         make(chan network.Stream),
-		newPeerError:          make(chan peer.ID),
+		opening:               make(map[peer.ID]bool),
+		newPeerStream:         make(chan peerStreamResult),
 		peerDead:              make(chan struct{}, 1),
 		peerDeadPend:          make(map[peer.ID]struct{}),
 		cancelCh:              make(chan *Subscription),
@@ -455,8 +454,7 @@ func WithStrictSignatureVerification(required bool) Option {
 	}
 }
 
-// WithBlacklist provides an implementation of the blacklist; the default is a
-// MapBlacklist
+// WithBlacklist replaces the concurrent blacklist created by NewMapBlacklist.
 func WithBlacklist(b Blacklist) Option {
 	return func(p *PubSub) error {
 		p.blacklist = b
@@ -529,6 +527,9 @@ func WithRawTracer(tracer RawTracer) Option {
 // as a signalling system, rather than a data delivery system.
 func WithMaxMessageSize(maxMessageSize int) Option {
 	return func(ps *PubSub) error {
+		if maxMessageSize < 0 {
+			return errors.New("maximum message size cannot be negative")
+		}
 		ps.maxMessageSize = maxMessageSize
 		return nil
 	}
@@ -581,6 +582,7 @@ func (p *PubSub) processLoop(ctx context.Context) {
 			queue.Close()
 		}
 		p.peers = nil
+		p.opening = nil
 		p.topics = nil
 		if gs, ok := p.rt.(*GossipSubRouter); ok && gs.meshFrozen {
 			gs.mesh = nil
@@ -589,18 +591,32 @@ func (p *PubSub) processLoop(ctx context.Context) {
 		p.seenMessages.Done()
 	}()
 
-	for {
+	// Once an active callback finishes, give cancellation priority over a
+	// backlog of ready RPCs. The select still wakes an idle loop on shutdown.
+	for ctx.Err() == nil {
 		select {
 		case <-p.newPeers:
 			p.handlePendingPeers()
 
-		case s := <-p.newPeerStream:
-			pid := s.Conn().RemotePeer()
+		case result := <-p.newPeerStream:
+			pid, q, s := result.pid, result.queue, result.stream
+			if p.peers[pid] != q {
+				// This attempt was removed or superseded while opening.
+				if s != nil {
+					s.Reset()
+				}
+				continue
+			}
 
-			q, ok := p.peers[pid]
-			if !ok {
-				log.Warn("new stream for unknown peer: ", pid)
-				s.Reset()
+			recheck := p.opening[pid]
+			delete(p.opening, pid)
+			if s == nil {
+				q.Close()
+				delete(p.peers, pid)
+				if recheck {
+					// Reapply the normal connectivity and blacklist checks.
+					p.notifyNewPeer(pid)
+				}
 				continue
 			}
 
@@ -612,10 +628,10 @@ func (p *PubSub) processLoop(ctx context.Context) {
 				continue
 			}
 
+			// Register the stream before it can report its own death.
 			p.rt.AddPeer(pid, s.Protocol())
-
-		case pid := <-p.newPeerError:
-			delete(p.peers, pid)
+			go p.handleSendingMessages(ctx, s, q)
+			go p.handlePeerDead(s)
 
 		case <-p.peerDead:
 			p.handleDeadPeers()
@@ -678,6 +694,7 @@ func (p *PubSub) processLoop(ctx context.Context) {
 			if ok {
 				q.Close()
 				delete(p.peers, pid)
+				delete(p.opening, pid)
 				for t, tmap := range p.topics {
 					if _, ok := tmap[pid]; ok {
 						delete(tmap, pid)
@@ -688,10 +705,9 @@ func (p *PubSub) processLoop(ctx context.Context) {
 			}
 
 		case <-ctx.Done():
-			log.Info("pubsub processloop shutting down")
-			return
 		}
 	}
+	log.Info("pubsub processloop shutting down")
 }
 
 func (p *PubSub) handlePendingPeers() {
@@ -714,6 +730,9 @@ func (p *PubSub) handlePendingPeers() {
 		}
 
 		if _, ok := p.peers[pid]; ok {
+			if _, pending := p.opening[pid]; pending {
+				p.opening[pid] = true
+			}
 			log.Debug("already have connection to peer: ", pid)
 			continue
 		}
@@ -725,8 +744,9 @@ func (p *PubSub) handlePendingPeers() {
 
 		rpcQueue := newRpcQueue(p.peerOutboundQueueSize)
 		rpcQueue.Push(p.getHelloPacket(), true)
-		go p.handleNewPeer(p.ctx, pid, rpcQueue)
 		p.peers[pid] = rpcQueue
+		p.opening[pid] = false
+		go p.handleNewPeer(p.ctx, pid, rpcQueue)
 	}
 }
 
@@ -750,6 +770,7 @@ func (p *PubSub) handleDeadPeers() {
 
 		q.Close()
 		delete(p.peers, pid)
+		delete(p.opening, pid)
 
 		for t, tmap := range p.topics {
 			if _, ok := tmap[pid]; ok {
@@ -773,6 +794,7 @@ func (p *PubSub) handleDeadPeers() {
 			rpcQueue := newRpcQueue(p.peerOutboundQueueSize)
 			rpcQueue.Push(p.getHelloPacket(), true)
 			p.peers[pid] = rpcQueue
+			p.opening[pid] = false
 			go p.handleNewPeerWithBackoff(p.ctx, pid, backoffDelay, rpcQueue)
 		}
 	}
@@ -804,7 +826,12 @@ func (p *PubSub) handleRemoveTopic(req *rmTopicReq) {
 		return
 	}
 
-	if len(topic.evtHandlers) == 0 &&
+	// Cancel can remove a handler outside the process loop. Topic.Close
+	// holds topic.mux, so no new handler can be added during this check.
+	topic.evtHandlerMux.RLock()
+	hasHandlers := len(topic.evtHandlers) != 0
+	topic.evtHandlerMux.RUnlock()
+	if !hasHandlers &&
 		len(p.mySubs[req.topic.topic]) == 0 &&
 		p.myRelays[req.topic.topic] == 0 {
 		delete(p.myTopics, topic.topic)
@@ -822,7 +849,9 @@ func (p *PubSub) handleRemoveTopic(req *rmTopicReq) {
 func (p *PubSub) handleRemoveSubscription(sub *Subscription) {
 	subs := p.mySubs[sub.topic]
 
-	if subs == nil {
+	// Next can read sub.err as soon as the channel closes. A repeated
+	// Cancel must not write it again while another subscriber is active.
+	if _, active := subs[sub]; !active {
 		return
 	}
 
@@ -885,22 +914,14 @@ func (p *PubSub) handleAddRelay(req *addRelayReq) {
 		p.rt.Join(topic)
 	}
 
-	// flag used to prevent calling cancel function multiple times
-	isCancelled := false
-
-	relayCancelFunc := func() {
-		if isCancelled {
-			return
-		}
-
+	// Each handle owns exactly one relay reference, even when callers
+	// cancel the same handle concurrently.
+	req.resp <- sync.OnceFunc(func() {
 		select {
 		case p.rmRelay <- topic:
-			isCancelled = true
 		case <-p.ctx.Done():
 		}
-	}
-
-	req.resp <- relayCancelFunc
+	})
 }
 
 // handleRemoveRelay removes one relay reference from bookkeeping.
@@ -1350,6 +1371,9 @@ func (p *PubSub) Subscribe(topic string, opts ...SubOpt) (*Subscription, error) 
 // enough.
 func WithBufferSize(size int) SubOpt {
 	return func(sub *Subscription) error {
+		if size < 0 {
+			return errors.New("subscription buffer size cannot be negative")
+		}
 		sub.ch = make(chan *Message, size)
 		return nil
 	}

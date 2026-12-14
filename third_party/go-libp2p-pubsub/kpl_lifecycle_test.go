@@ -25,6 +25,82 @@ func (b *kplTrackedAddrBook) Close() error {
 	return b.AddrBook.(io.Closer).Close()
 }
 
+func TestKPLLifecycleInvalidConstructorOptions(t *testing.T) {
+	options := map[string]Option{
+		"direct ticks":        WithDirectConnectTicks(0),
+		"validation throttle": WithValidateThrottle(-1),
+		"message size":        WithMaxMessageSize(-1),
+		"score inspection":    WithPeerScoreInspect(PeerScoreInspectFn(func(map[peer.ID]float64) {}), 0),
+	}
+	for name, change := range map[string]func(*GossipSubParams){
+		"negative degree":           func(p *GossipSubParams) { p.D = -1 },
+		"excess degree":             func(p *GossipSubParams) { p.D = p.Dhi + 1 },
+		"negative score count":      func(p *GossipSubParams) { p.Dscore = -1 },
+		"excess score count":        func(p *GossipSubParams) { p.Dscore = p.Dhi + 1 },
+		"negative lazy count":       func(p *GossipSubParams) { p.Dlazy = -1 },
+		"negative prune peers":      func(p *GossipSubParams) { p.PrunePeers = -1 },
+		"negative graft peers":      func(p *GossipSubParams) { p.OpportunisticGraftPeers = -1 },
+		"negative IHAVE length":     func(p *GossipSubParams) { p.MaxIHaveLength = -1 },
+		"negative IDONTWANT length": func(p *GossipSubParams) { p.MaxIDontWantLength = -1 },
+		"negative IDONTWANT TTL":    func(p *GossipSubParams) { p.IDontWantMessageTTL = -1 },
+		"direct ticks in params":    func(p *GossipSubParams) { p.DirectConnectTicks = 0 },
+		"graft ticks":               func(p *GossipSubParams) { p.OpportunisticGraftTicks = 0 },
+		"heartbeat interval":        func(p *GossipSubParams) { p.HeartbeatInterval = 0 },
+		"pending connections":       func(p *GossipSubParams) { p.MaxPendingConnections = -1 },
+		"empty history":             func(p *GossipSubParams) { p.HistoryLength, p.HistoryGossip = 0, 0 },
+		"negative gossip":           func(p *GossipSubParams) { p.HistoryGossip = -1 },
+		"excess gossip":             func(p *GossipSubParams) { p.HistoryGossip = p.HistoryLength + 1 },
+	} {
+		params := DefaultGossipSubParams()
+		change(&params)
+		options[name] = WithGossipSubParams(params)
+	}
+	for name, opt := range options {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if v := recover(); v != nil {
+					t.Fatalf("option panicked: %v", v)
+				}
+			}()
+			params := DefaultGossipSubParams()
+			gs := &GossipSubRouter{params: params, score: &peerScore{}}
+			p := &PubSub{rt: gs, val: &validation{}}
+			if err := opt(p); err == nil {
+				t.Fatal("invalid option accepted")
+			}
+			if gs.params != params || gs.score.inspect != nil || gs.connect != nil || gs.mcache != nil || p.val.validateThrottle != nil || p.maxMessageSize != 0 {
+				t.Fatal("rejected option changed router state")
+			}
+		})
+	}
+	t.Run("negative subscription buffer", func(t *testing.T) {
+		sub := &Subscription{}
+		if err := WithBufferSize(-1)(sub); err == nil || sub.ch != nil {
+			t.Fatal("invalid buffer size accepted")
+		}
+	})
+	t.Run("valid zero capacities", func(t *testing.T) {
+		p := &PubSub{rt: &GossipSubRouter{}, val: &validation{}}
+		cfg := DefaultGossipSubParams()
+		cfg.MaxPendingConnections, cfg.HistoryGossip = 0, 0
+		cfg.MaxIHaveLength, cfg.MaxIDontWantLength, cfg.IDontWantMessageTTL = 0, 0, 0
+		cfg.PrunePeers, cfg.OpportunisticGraftPeers = 0, 0
+		for _, opt := range []Option{WithGossipSubParams(cfg), WithValidateThrottle(0), WithMaxMessageSize(0)} {
+			if err := opt(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sub := &Subscription{}
+		if err := WithBufferSize(0)(sub); err != nil || sub.ch == nil || cap(sub.ch) != 0 {
+			t.Fatalf("unbuffered subscription rejected: %v", err)
+		}
+	})
+}
+
+type kplDirectIDHost struct{ host.Host }
+
+func (kplDirectIDHost) ID() peer.ID { return "bc" }
+
 func TestKPLPubSubInitializationFailureReleasesResources(t *testing.T) {
 	failure := errors.New("initialization failed")
 	for name, options := range map[string][]Option{
@@ -118,7 +194,7 @@ func TestKPLInitialDirectConnectStopsDuringDelayAndQueueWait(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			gs := &GossipSubRouter{
-				p:       &PubSub{ctx: ctx},
+				p:       &PubSub{ctx: ctx, host: kplDirectIDHost{}},
 				params:  GossipSubParams{DirectConnectInitialDelay: delay},
 				direct:  map[peer.ID]struct{}{"one": {}, "two": {}},
 				connect: make(chan connectInfo),

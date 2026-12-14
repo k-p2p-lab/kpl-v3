@@ -73,7 +73,7 @@ func TestActualMeshApplicationScoreWithOmittedSelectiveGroups(t *testing.T) {
 			t.Fatalf("score config: %v", err)
 		}
 		server := &Server{config: model.PeerProcessConfig{Node: model.Node{ID: id, RunID: "score-test"}, NodeConfig: config}, host: h,
-			topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: model.Node{ID: id, RunID: "score-test"}, events: make(chan model.TraceEvent)},
+			topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: model.Node{ID: id, RunID: "score-test"}, events: make(chan *model.TraceEvent)},
 		}
 		t.Cleanup(server.Close)
 		if err := server.startPubSub(ctx); err != nil {

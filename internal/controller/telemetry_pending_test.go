@@ -84,7 +84,7 @@ func TestPendingTelemetrySurvivesLaterUnconfirmedFailures(t *testing.T) {
 				})
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
-				err := s.drainAgentTelemetry(ctx, "pending", model.Agent{URL: "http://agent"})
+				err := s.drainAgentTelemetry(ctx, "pending", model.Agent{URL: "http://agent"}, false)
 				if outcome == "confirmed" {
 					if err != nil || hasPendingRunTelemetry(err) {
 						t.Fatalf("successful confirmation remained pending: %v", err)

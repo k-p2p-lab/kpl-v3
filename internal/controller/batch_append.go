@@ -14,6 +14,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 )
@@ -263,17 +264,20 @@ func (s *Server) AppendScenarioBatch(parent context.Context, id string, addition
 	if additional < 1 || expected < 1 || expected > maxScenarioRepetitions || additional > maxScenarioRepetitions-expected {
 		return model.Experiment{}, fmt.Errorf("invalid extension: group limit is %d", maxScenarioRepetitions)
 	}
-	s.cancelMu.Lock()
+	if err := contextlock.Lock(parent, &s.cancelMu); err != nil {
+		return model.Experiment{}, err
+	}
 	defer s.cancelMu.Unlock()
 	if s.queueStoppingLocked() {
 		return model.Experiment{}, errors.New("controller is shutting down")
 	}
-	if err := parent.Err(); err != nil {
+	if err := contextlock.Lock(parent, &s.analysisJobMu); err != nil {
 		return model.Experiment{}, err
 	}
-	s.analysisJobMu.Lock()
 	defer s.analysisJobMu.Unlock()
-	s.state.persistMu.Lock()
+	if err := contextlock.Lock(parent, &s.state.persistMu); err != nil {
+		return model.Experiment{}, err
+	}
 	err := s.rollbackBatchExtensionLocked(id)
 	s.state.persistMu.Unlock()
 	if err != nil {
@@ -293,7 +297,9 @@ func (s *Server) AppendScenarioBatch(parent context.Context, id string, addition
 			return model.Experiment{}, errBatchNotAppendable
 		}
 	}
-	s.state.persistMu.Lock()
+	if err := contextlock.Lock(parent, &s.state.persistMu); err != nil {
+		return model.Experiment{}, err
+	}
 	defer s.state.persistMu.Unlock()
 	batch := &repeatBatch{repetitions: expected + additional}
 	for _, member := range all {

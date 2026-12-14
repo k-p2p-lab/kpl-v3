@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 )
@@ -69,13 +70,12 @@ func (s *Server) startScenarioRepeated(parent context.Context, raw []byte, repet
 	if err != nil {
 		return model.Experiment{}, err
 	}
-	s.cancelMu.Lock()
+	if err := contextlock.Lock(parent, &s.cancelMu); err != nil {
+		return model.Experiment{}, err
+	}
 	defer s.cancelMu.Unlock()
 	if s.queueStoppingLocked() {
 		return model.Experiment{}, errors.New("controller is shutting down")
-	}
-	if err := parent.Err(); err != nil {
-		return model.Experiment{}, err
 	}
 	executionID := cryptorand.Text()
 	experiments := make([]model.Experiment, repetitions)
@@ -104,7 +104,9 @@ func (s *Server) startScenarioRepeated(parent context.Context, raw []byte, repet
 
 	// Reserve every manifest before running any phase. A partial disk failure
 	// rolls back only the new, exclusively created directories owned by this call.
-	s.state.persistMu.Lock()
+	if err := contextlock.Lock(parent, &s.state.persistMu); err != nil {
+		return model.Experiment{}, err
+	}
 	err = s.admitScenarioResultGroup(parent, scenarioID, experiments[0].BatchID, func() error {
 		return s.commitBatchAdmissionLocked(parent, experiments[0].BatchID, experiments, raw, repetitions, nil, nil)
 	})
@@ -291,19 +293,28 @@ func (s *Server) runRepeatedScenarios(ctx context.Context, batch *repeatBatch, e
 				s.cancelQueuedIterations(experiments[index:], "Cannot start next run: "+err.Error())
 				return
 			}
-		}
-		if experiment.State == "queued" {
-			s.updateExperiment(experiment.ID, func(current *model.Experiment) {
+			err := s.updateExperimentContext(ctx, experiment.ID, func(current *model.Experiment) {
+				// Stop marks the request under this same state lock before canceling
+				// the batch context. A queued Stop must leave the Run unstarted.
+				if current.StopRequested || ctx.Err() != nil {
+					return
+				}
 				current.State = "running"
 				current.PhaseName = ""
 				current.StartedAt = time.Now().UTC()
 				if s.config.NetworkManagerURL != "" {
 					current.StartedAt = time.Time{}
 				}
+				experiment = *current
 			})
-			s.state.mu.RLock()
-			experiment = s.state.experiments[experiment.ID]
-			s.state.mu.RUnlock()
+			if err != nil || experiment.State != "running" || ctx.Err() != nil {
+				reason := "Repetition batch was canceled before this iteration started"
+				if err != nil && ctx.Err() == nil {
+					reason = "Cannot start next run: " + err.Error()
+				}
+				s.cancelQueuedIterations(experiments[index:], reason)
+				return
+			}
 		}
 		s.runScenario(ctx, experiment, spec)
 		s.state.persistMu.Lock()
@@ -338,6 +349,9 @@ func (s *Server) cancelQueuedIterations(experiments []model.Experiment, reason s
 		s.updateExperiment(experiment.ID, func(current *model.Experiment) {
 			current.State = "canceled"
 			current.PhaseName = ""
+			// These iterations never entered runScenario, even if a provisional
+			// start time was visible while persisting the admission.
+			current.StartedAt = time.Time{}
 			current.FinishedAt = time.Now().UTC()
 			current.Error = reason
 		})

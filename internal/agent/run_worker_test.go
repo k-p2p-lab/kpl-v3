@@ -278,7 +278,7 @@ func TestRunProcessCrashKeepsDockerCreationOwnership(t *testing.T) {
 	if _, err := s.proveRunReset("crash"); err != nil {
 		t.Fatalf("runtime failure did not restore resource baseline: %v", err)
 	}
-	if err := s.runWorkerAdmissionReady("next"); err != nil {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next"); err != nil {
 		t.Fatalf("reaped runtime failure permanently blocked next Run: %v", err)
 	}
 	files, _ = filepath.Glob(filepath.Join(s.config.DataDir, "runtime-peer-intents", "*.json"))
@@ -588,13 +588,13 @@ func TestRunProcessResetWaitsForLateIngressAndRejectsDirtyNextRun(t *testing.T) 
 	if !s.enqueueEvents(model.EventBatch{Events: []model.TraceEvent{{EventID: "after-reset", RunID: "late", NodeID: "peer", Type: "join", Timestamp: time.Now().UTC()}}}) {
 		t.Fatal("valid late telemetry was discarded")
 	}
-	if err := s.runWorkerAdmissionReady("next"); !errors.Is(err, errRunResetPending) {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next"); !errors.Is(err, errRunResetPending) {
 		t.Fatalf("dirty next Run was admitted: %v", err)
 	}
 	if response := drainAgentRunForTest(t, s, "late"); response.Code != 204 {
 		t.Fatalf("late recovery: %d %s", response.Code, response.Body)
 	}
-	if err := s.runWorkerAdmissionReady("next"); err != nil {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next"); err != nil {
 		t.Fatalf("clean baseline did not reopen admission: %v", err)
 	}
 	if err := s.fenceExperimentNetwork(t.Context(), model.ExperimentNetworkRequest{RunID: "late", Epoch: "stale", RequestedAt: time.Now()}); err == nil {
@@ -913,7 +913,7 @@ func TestRunProcessInitializationFailureKeepsUnquiescentHandle(t *testing.T) {
 		t.Fatal("blocked broker was falsely reported quiescent")
 	default:
 	}
-	if err := s.runWorkerAdmissionReady("next"); !errors.Is(err, errRunResetPending) {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next"); !errors.Is(err, errRunResetPending) {
 		t.Fatalf("failed initialization admitted another worker: %v", err)
 	}
 	response := drainAgentRunForTest(t, s, "init-failure")
@@ -932,7 +932,7 @@ func TestRunProcessInitializationFailureKeepsUnquiescentHandle(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &failed); err != nil || response.Code != 503 || failed.Code != "run_worker_failed" || failed.WorkerPending {
 		t.Fatalf("cleaned startup failure lost its outcome or kept a false barrier: %d %s", response.Code, response.Body)
 	}
-	if err := s.runWorkerAdmissionReady("next"); err != nil {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next"); err != nil {
 		t.Fatalf("confirmed initialization cleanup kept admission closed: %v", err)
 	}
 }

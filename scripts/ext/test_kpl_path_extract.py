@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 
 EXTRACTOR = Path(__file__).resolve().with_name("kpl_path_extract.py")
@@ -37,9 +38,10 @@ class PathExtractorCLITests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.output_number = 0
 
-    def extract(self, source, *options):
-        self.output_number += 1
-        output = self.root / f"output-{self.output_number}"
+    def extract(self, source, *options, output=None):
+        if output is None:
+            self.output_number += 1
+            output = self.root / f"output-{self.output_number}"
         result = subprocess.run(
             [sys.executable, str(EXTRACTOR), str(source), "--out", str(output),
              "--quiet", *options],
@@ -221,6 +223,123 @@ class PathExtractorCLITests(unittest.TestCase):
         self.assertEqual(float(messages[0]["mean_hop"]), 2.0)
         self.assertEqual(self.snapshot(source), original)
 
+    def test_directory_reads_ordered_sealed_logs_before_tail(self):
+        source = self.chain_input()
+        expected, baseline = self.extract(source, "--workers", "1")
+        self.assert_success(expected)
+        tail = source / "events.jsonl"
+        lines = tail.read_bytes().splitlines(keepends=True)
+        # A relay parent and competing equal-time delivery span different files.
+        first = source / "events-segment-20261212T120000.000000000-a.jsonl"
+        second = source / "events-segment-20261212T120001.000000000-b.jsonl"
+        second.write_bytes(b"".join(lines[5:10]))
+        first.write_bytes(b"".join(lines[:5]))
+        tail.write_bytes(b"".join(lines[10:]))
+        (source / "observations.jsonl").rename(source / "observations-segment-20261212T120000.000000000-a.jsonl")
+        for options in ([], ["--events-extra", str(first)]):
+            actual, output = self.extract(source, "--workers", "2", *options)
+            self.assert_success(actual)
+            for name in CSV_FILES:
+                self.assertEqual(self.csv_bytes(output / name), self.csv_bytes(baseline / name), name)
+        tail.rename(source / "events-segment-20261212T120002.000000000-c.jsonl")
+        actual, output = self.extract(source, "--workers", "1")
+        self.assert_success(actual)
+        self.assertEqual(self.csv_bytes(output / "message_summary.csv"), self.csv_bytes(baseline / "message_summary.csv"))
+
+    def test_zipped_run_reads_segments_before_tail_and_rejects_ambiguous_parts(self):
+        source = self.chain_input()
+        expected, baseline = self.extract(source, "--workers", "1")
+        self.assert_success(expected)
+        lines = (source / "events.jsonl").read_bytes().splitlines(keepends=True)
+        path = self.root / "run.zip"
+        for with_tail in (True, False):
+            with zipfile.ZipFile(path, "w") as archive:
+                tail = "events.jsonl" if with_tail else "events-segment-003.jsonl"
+                archive.writestr("one/" + tail, b"".join(lines[10:]))
+                archive.writestr("one/events-segment-002.jsonl", b"".join(lines[4:10]))
+                archive.writestr("one/events-segment-001.jsonl", b"".join(lines[:4]))
+                archive.write(source / "observations.jsonl", "one/observations-segment-001.jsonl")
+            actual, output = self.extract(path, "--workers", "2")
+            self.assert_success(actual)
+            for name in CSV_FILES:
+                self.assertEqual(self.csv_bytes(output / name), self.csv_bytes(baseline / name), name)
+        for extra in ("./one/events-segment-001.jsonl", "two/events-segment-001.jsonl", "one/events.jsonl.gz"):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("one/events-segment-001.jsonl", b"".join(lines))
+                archive.writestr("one/events.jsonl", b"")
+                archive.writestr(extra, b"")
+            result, out = self.extract(path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((out / "manifest.json").exists())
+
+    def test_run_selector_requires_matching_events_and_keeps_mixed_raw_filtering(self):
+        source = self.root / "mixed.jsonl"
+        records = [{"runId": rid, "type": "peer_note"} for rid in (RUN_ID, "run-other")]
+        source.write_text("".join(json.dumps(e) + "\n" for e in records))
+        result, output = self.extract(source, "--run-id", "run-typo")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((output / "manifest.json").exists())
+        result, output = self.extract(source, "--run-id", RUN_ID)
+        self.assert_success(result)
+        manifest = json.loads((output / "manifest.json").read_text())
+        self.assertEqual(manifest["counts"]["unique_events"], 1)
+        self.assertEqual(manifest["counts"]["other_run_records_skipped"], 1)
+
+    def test_check_existing_respects_json_line_limit(self):
+        source = self.root / "events.jsonl"
+        event = {"runId": RUN_ID, "timestamp": "2026-11-16T00:00:00Z",
+                 "type": "peer_note", "eventId": "note", "note": "x" * (1 << 20)}
+        source.write_text(json.dumps(event) + "\n", encoding="utf-8")
+        result, out = self.extract(source, "--workers", "1")
+        self.assert_success(result)
+        same, _ = self.extract(source, "--check-existing", "--max-line-mib", "64", output=out)
+        self.assert_success(same)
+        stricter, _ = self.extract(source, "--check-existing", "--max-line-mib", "1", output=out)
+        self.assertNotEqual(stricter.returncode, 0)
+        self.assertIn("different extraction settings", stricter.stderr)
+        fresh, _ = self.extract(source, "--workers", "1", "--max-line-mib", "1")
+        self.assertNotEqual(fresh.returncode, 0)
+        self.assertIn("line exceeds 1 MiB", fresh.stderr)
+
+    def test_mixed_agent_clock_basis_preserves_raw_difference_only(self):
+        source = self.chain_input()
+        log = source / "events.jsonl"
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        for event in events:
+            event["agentId"] = "shared-host"
+            if event["type"] == "deliver" and event["nodeId"] == "relay":
+                event["fields"].pop("clockBasis")
+        log.write_text("".join(json.dumps(e) + "\n" for e in events))
+        result, output = self.extract(source, "--workers", "1")
+        self.assert_success(result)
+        rows = {row["node"]:row for row in self.csv_rows(output, "receiver_paths.csv.gz")}
+        relay = rows["relay"]
+        self.assertEqual(relay["parent_clock"], "incompatible-clock-basis")
+        self.assertEqual(float(relay["parent_delta_raw"]), 10)
+        for field in ("latency", "parent_delta", "parent_to_send"):
+            self.assertEqual(relay[field], "", field)
+        self.assertEqual(rows["receiver"]["parent_clock"], "same-agent-estimate")
+        self.assertEqual(float(rows["receiver"]["parent_delta"]), 10)
+        quality, = self.csv_rows(output, "hop_quality.csv")
+        self.assertEqual(quality["unverified_parent_intervals"], "1")
+
+    def test_ambiguous_publications_exclude_inferred_root_timing(self):
+        source = self.chain_input()
+        log = source / "events.jsonl"
+        pub = next(e for e in map(json.loads, log.read_text().splitlines()) if e["type"] == "publish")
+        pub.update(timestamp="2026-11-16T00:00:00.008Z", sequence=1000000)
+        with log.open("a") as f:
+            f.write(json.dumps(pub) + "\n")
+        result, output = self.extract(source, "--workers", "2")
+        self.assert_success(result)
+        row, = self.csv_rows(output, "message_summary.csv")
+        self.assertEqual(row["publication_records"], "2")
+        self.assertEqual(row["snapshot_status"], "ambiguous_publication")
+        for key in ("hop_resolved", "latency_n", "parent_delta_n"):
+            self.assertEqual(row[key], "0", key)
+        self.assertEqual(row["publish_at"], "")
+        self.assertEqual(row["remote_first_receipts"], "2")
+
     def archive_input(self):
         source = self.chain_input()
         archived = self.root / RUN_ID
@@ -278,6 +397,25 @@ class PathExtractorCLITests(unittest.TestCase):
         for key in ("run_id", "counts", "event_type_counts", "input_experiment", "definitions"):
             self.assertEqual(unverified[key], confirmed[key], key)
         self.assertEqual(self.snapshot(source), before)
+
+    def test_archive_binds_event_and_experiment_ids_to_committed_run(self):
+        source, manifest = self.archive_input()
+        (source / ".kpl-archive.json").write_text(json.dumps(manifest))
+        (source / "experiment.json").write_text(json.dumps({"id": "run-other"}))
+        result, _ = self.extract(source, "--list-sources")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Run ID", result.stderr)
+        del manifest["files"]["experiment.json"]
+        (source / "experiment.json").unlink()
+        path = source / "events.jsonl"
+        data = path.read_bytes().replace(RUN_ID.encode(), b"run-other")
+        path.write_bytes(data)
+        manifest["logs"]["events.jsonl"][0].update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        (source / ".kpl-archive.json").write_text(json.dumps(manifest))
+        for options in ([], ["--run-id", RUN_ID], ["--run-id", "run-other"]):
+            result, output = self.extract(source, "--verify-archive-sha256", *options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((output / "manifest.json").exists())
 
 
 if __name__ == "__main__":

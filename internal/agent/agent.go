@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
@@ -74,7 +75,8 @@ type process struct {
 	createUncertain       bool // mu; the daemon may still complete an interrupted create.
 	done                  chan struct{}
 	cleanupErr            error
-	exitErr               error // mu; process failure survives container-removal retries.
+	exitErr               error     // mu; process failure survives container-removal retries.
+	terminationObservedAt time.Time // mu; storage retries retain the original confirmed exit.
 	heartbeatAcknowledged bool
 	// Peer source time is distinct from node.LastSeen, which is the Agent's
 	// receipt time. Only timestamps from this process are compared for order.
@@ -127,7 +129,7 @@ type Server struct {
 	runFences                 map[string]uint64
 	shuttingDown              bool
 	analysisActive            bool // mu; reserves this host against Peer admission
-	eventsMu                  sync.Mutex
+	eventsMu                  contextlock.Mutex
 	events                    []model.TraceEvent
 	eventsInFlight            int
 	telemetryDecoders         atomic.Int32
@@ -591,7 +593,7 @@ func (s *Server) admitNode(ctx, processParent context.Context, request model.Cre
 	}
 	resolvedConfig.Network = networkConfig
 	if s.config.RunWorkerFactory != nil {
-		if err := s.runWorkerAdmissionReady(request.RunID); err != nil {
+		if err := s.runWorkerAdmissionReady(ctx, request.RunID); err != nil {
 			return model.Node{}, err
 		}
 	}
@@ -810,7 +812,10 @@ func (s *Server) finishProcess(nodeID string, proc *process, runErr, cleanupErr 
 	state, message := model.NodeStopped, ""
 	s.mu.Lock()
 	current, ok := s.processes[nodeID]
-	if runErr != nil && proc.node.State != model.NodeStopping {
+	// A requested stop can cancel the Docker wait. If the daemon already
+	// returned a nonzero exit code, a later stop during logs or removal
+	// must not turn that confirmed failure into a successful stop.
+	if runErr != nil && (proc.node.State != model.NodeStopping || errors.Is(runErr, errPeerContainerExit)) {
 		proc.exitErr = runErr
 	}
 	if cleanupErr != nil || proc.exitErr != nil {
@@ -823,6 +828,10 @@ func (s *Server) finishProcess(nodeID string, proc *process, runErr, cleanupErr 
 		current.node.State = model.NodeStopping
 		current.node.LastSeen = observedAt
 		if cleanupErr == nil {
+			if current.terminationObservedAt.IsZero() {
+				current.terminationObservedAt = observedAt
+			}
+			observedAt = current.terminationObservedAt
 			// This bounds the exit time, not the end of a subscription session.
 			termination = &model.TraceEvent{EventID: cryptorand.Text(), RunID: current.node.RunID, NodeID: nodeID, AgentID: s.config.ID, Type: "measurement_terminated", Timestamp: observedAt}
 		}
@@ -1110,31 +1119,51 @@ func (s *Server) capacityUsedLocked() int {
 	return count
 }
 
-func (s *Server) enqueueEvents(batch model.EventBatch) bool {
-	s.eventsMu.Lock()
+// admitTelemetry owns the decoded request. An encoding error makes it
+// permanently invalid. Capacity and storage failures remain retryable.
+func (s *Server) admitTelemetry(ctx context.Context, batch model.EventBatch) (bool, error) {
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	batch.AgentID = s.config.ID
+	for i := range batch.Events {
+		batch.Events[i].AgentID = batch.AgentID
+	}
+	limit, err := batch.EventByteLimit()
+	if err != nil {
+		return false, err
+	}
+	write, err := encodeTelemetryWrite(batch.Events, limit)
+	if err != nil {
+		return false, err
+	}
+	for i := range write.records {
+		if err := batch.Events[i].ValidateReceiptSize(write.records[i].size, limit); err != nil {
+			return false, err
+		}
+	}
+	// Release the decoder if the sender leaves before spool ownership.
+	// Once admitted, finish the durable append even if the response is lost.
+	if err := s.eventsMu.LockContext(ctx); err != nil {
+		return false, nil
+	}
 	// Reserve space for batches already being sent. A failed Controller request
 	// must be requeued without discarding events the Agent has acknowledged.
-	if s.telemetryClosed || s.telemetryHostRebootClosed || s.pendingEventsLocked()+len(batch.Events) > telemetryBacklogEvents {
+	if s.telemetryClosed || s.telemetryHostRebootClosed ||
+		s.pendingEventsLocked()+len(batch.Events) > telemetryBacklogEvents ||
+		s.pendingBytesLocked()+write.size() > telemetryBacklogBytes {
 		s.eventsMu.Unlock()
-		return false
+		return false, nil
 	}
-	for i := range batch.Events {
-		batch.Events[i].AgentID = s.config.ID
-	}
-	size, err := telemetryEncodedSize(batch.Events)
-	if err != nil || s.pendingBytesLocked()+size > telemetryBacklogBytes {
-		s.eventsMu.Unlock()
-		return false
-	}
-	if err := s.spool.append(batch.Events); err != nil {
+	if err := s.spool.appendLog(write); err != nil {
 		s.spoolError = err
 		s.eventsMu.Unlock()
 		s.logger.Error("persist telemetry spool", "error", err)
-		return false
+		return false, nil
 	}
 	if s.spool == nil {
 		s.events = append(s.events, batch.Events...)
-		s.eventsBytes += size
+		s.eventsBytes += write.size()
 	}
 	length := s.pendingEventsLocked()
 	s.eventsMu.Unlock()
@@ -1144,7 +1173,7 @@ func (s *Server) enqueueEvents(batch model.EventBatch) bool {
 		default:
 		}
 	}
-	return true
+	return true, nil
 }
 
 func (s *Server) closeTelemetry() {
@@ -1154,7 +1183,9 @@ func (s *Server) closeTelemetry() {
 }
 
 func (s *Server) flushEvents(ctx context.Context) {
-	s.eventsMu.Lock()
+	if err := s.eventsMu.LockContext(ctx); err != nil {
+		return
+	}
 	// Cleanup handlers can drain while controlLoop is forwarding a batch. Keep
 	// a single request in flight so retries remain ahead of subsequent events.
 	if s.eventsInFlight > 0 {
@@ -1206,12 +1237,18 @@ func (s *Server) flushEvents(ctx context.Context) {
 }
 
 func (s *Server) drainEvents(ctx context.Context) error {
-	for ctx.Err() == nil {
-		s.eventsMu.Lock()
+	for {
+		if err := s.lockDrainSnapshot(ctx); err != nil {
+			return fmt.Errorf("check Agent telemetry backlog: %w", err)
+		}
 		remaining := s.pendingEventsLocked()
 		s.eventsMu.Unlock()
 		if remaining == 0 {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			s.logger.Warn("telemetry drain incomplete", "events", remaining, "error", err)
+			return fmt.Errorf("drain Agent telemetry (%d events remaining): %w", remaining, err)
 		}
 		s.flushEvents(ctx)
 		select {
@@ -1219,14 +1256,6 @@ func (s *Server) drainEvents(ctx context.Context) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	s.eventsMu.Lock()
-	remaining := s.pendingEventsLocked()
-	s.eventsMu.Unlock()
-	if remaining > 0 {
-		s.logger.Warn("telemetry drain incomplete", "events", remaining, "error", ctx.Err())
-		return fmt.Errorf("drain Agent telemetry (%d events remaining): %w", remaining, ctx.Err())
-	}
-	return nil
 }
 
 // Retain one pending exit marker per process instead of silently losing it
@@ -1314,7 +1343,7 @@ func (s *Server) postData(ctx context.Context, path string, data []byte, output 
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || path == "/api/v1/events/batch" && resp.StatusCode != http.StatusNoContent {
 		message, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &controllerResponseError{resp.StatusCode, resp.Status, strings.TrimSpace(string(message))}
 	}

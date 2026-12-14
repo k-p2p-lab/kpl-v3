@@ -500,13 +500,7 @@ func (s *state) appendEventsContext(ctx context.Context, batch model.EventBatch)
 	}
 	now := time.Now().UTC()
 	for i := range batch.Events {
-		if batch.Events[i].AgentID == "" {
-			batch.Events[i].AgentID = batch.AgentID
-		}
-		// Bandwidth requires its source timestamp; receipt time cannot repair it.
-		if batch.Events[i].Timestamp.IsZero() && batch.Events[i].Type != "bandwidth" {
-			batch.Events[i].Timestamp = now
-		}
+		batch.Events[i].FillDefaults(batch.AgentID, now)
 	}
 	byRun := make(map[string][]model.TraceEvent)
 	for _, event := range batch.Events {
@@ -535,11 +529,6 @@ func (s *state) appendRunEventsContext(ctx context.Context, runID string, events
 	if s.journalOnly {
 		return s.appendJournalEventsContext(ctx, runID, events)
 	}
-	defer func() {
-		if resultErr != nil {
-			s.recordRunWriteError(runID, resultErr)
-		}
-	}()
 	// Wait for run readers before taking persistence/inventory locks. Slow
 	// metric reconstruction must not stall heartbeat or experiment control.
 	var accumulator *runMetricAccumulator
@@ -550,8 +539,13 @@ func (s *state) appendRunEventsContext(ctx context.Context, runID string, events
 		if accumulator == nil {
 			accumulator = newLiveRunMetricAccumulator()
 		}
-		accumulator.dataMu.Lock()
-		s.persistMu.Lock()
+		if err := contextlock.Lock(ctx, &accumulator.dataMu); err != nil {
+			return err
+		}
+		if err := contextlock.Lock(ctx, &s.persistMu); err != nil {
+			accumulator.dataMu.Unlock()
+			return err
+		}
 		s.mu.RLock()
 		current := s.runMetrics[runID]
 		s.mu.RUnlock()
@@ -562,6 +556,13 @@ func (s *state) appendRunEventsContext(ctx context.Context, runID string, events
 		s.persistMu.Unlock()
 		accumulator.dataMu.Unlock()
 	}
+	// Pre-commit cancellation is retryable and must not mark the Run as
+	// damaged. Once both locks are ours, finish and report the actual write.
+	defer func() {
+		if resultErr != nil {
+			s.recordRunWriteError(runID, resultErr)
+		}
+	}()
 	defer accumulator.dataMu.Unlock()
 	defer s.persistMu.Unlock()
 	if runID != "" {
@@ -637,7 +638,7 @@ func (s *state) persistEventsLocked(runID string, events []model.TraceEvent) err
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create run directory: %w", err)
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "events.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, "events.jsonl"), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("open event log: %w", err)
 	}
@@ -646,12 +647,8 @@ func (s *state) persistEventsLocked(runID string, events []model.TraceEvent) err
 		f.Close()
 		return err
 	}
-	if _, err := f.Write(data.Bytes()); err != nil {
-		rollbackErr := f.Truncate(info.Size())
+	if err := appendLogRows(f, info.Size(), data.Bytes()); err != nil {
 		f.Close()
-		if rollbackErr != nil {
-			return fmt.Errorf("write event: %w; rollback: %v", err, rollbackErr)
-		}
 		return fmt.Errorf("write event: %w", err)
 	}
 	if err := f.Sync(); err != nil {

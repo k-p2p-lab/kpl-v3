@@ -18,21 +18,24 @@ import (
 )
 
 type peerCreationIntent struct {
-	Version          int       `json:"version"`
-	AgentID          string    `json:"agentId"`
-	RunID            string    `json:"runId"`
-	NodeID           string    `json:"nodeId"`
-	Generation       uint64    `json:"generation"`
-	Epoch            string    `json:"epoch"`
-	AttemptName      string    `json:"attemptName"`
-	ContainerID      string    `json:"containerId,omitempty"`
-	CreateAttempted  bool      `json:"createAttempted,omitempty"`
-	CleanupConfirmed bool      `json:"cleanupConfirmed,omitempty"`
-	StartedAt        time.Time `json:"startedAt"`
-	AdmissionUntil   time.Time `json:"admissionUntil"`
-	TerminationID    string    `json:"terminationId"`
-	TerminatedAt     time.Time `json:"terminatedAt,omitempty"`
+	Version          int         `json:"version"`
+	AgentID          string      `json:"agentId"`
+	RunID            string      `json:"runId"`
+	NodeID           string      `json:"nodeId"`
+	Generation       uint64      `json:"generation"`
+	Epoch            string      `json:"epoch"`
+	AttemptName      string      `json:"attemptName"`
+	ContainerID      string      `json:"containerId,omitempty"`
+	CreateAttempted  bool        `json:"createAttempted,omitempty"`
+	CleanupConfirmed bool        `json:"cleanupConfirmed,omitempty"`
+	StartedAt        time.Time   `json:"startedAt"`
+	AdmissionUntil   time.Time   `json:"admissionUntil"`
+	TerminationID    string      `json:"terminationId"`
+	TerminatedAt     time.Time   `json:"terminatedAt,omitempty"`
+	TerminalNode     *model.Node `json:"terminalNode,omitempty"`
 }
+
+const maxPeerIntentBytes = heartbeatBodyLimit + (64 << 10)
 
 func (s *Server) beginPeerIntent(proc *process, node model.Node) (model.Node, error) {
 	name, err := peerContainerName(node)
@@ -187,20 +190,28 @@ func (s *Server) completePeerIntent(proc *process, event model.TraceEvent, state
 	if intent.TerminatedAt.IsZero() {
 		intent.TerminatedAt = event.Timestamp
 	}
-	intent.Version, intent.CleanupConfirmed = 2, true
-	data, err := json.Marshal(intent)
-	if err == nil {
-		err = writeTelemetryFile(path, data)
-	}
-	if err != nil {
-		return err
-	}
 	node.State, node.Error, node.LastSeen = state, message, intent.TerminatedAt
 	if node.Metadata == nil {
 		node.Metadata = make(map[string]string)
 	}
 	node.Metadata["cleanupComplete"] = "true"
 	node.Metadata["stoppedAt"] = intent.TerminatedAt.Format(time.RFC3339Nano)
+	if intent.TerminalNode != nil {
+		node = *intent.TerminalNode
+	}
+	// Publish the observed exit with its cleanup receipt. Recovery may run
+	// after this rename but before the history or termination queue commits.
+	intent.Version, intent.CleanupConfirmed, intent.TerminalNode = 2, true, &node
+	data, err := json.Marshal(intent)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxPeerIntentBytes {
+		return errors.New("terminal Peer creation intent exceeds size limit")
+	}
+	if err := writeTelemetryFile(path, data); err != nil {
+		return err
+	}
 	s.history.mu.Lock()
 	err = s.history.saveNodes([]model.Node{node})
 	s.history.mu.Unlock()
@@ -292,7 +303,12 @@ func (s *Server) recoverPeerIntent(ctx context.Context, path string) error {
 	// Do not rewrite its already confirmed outcome and timestamps:
 	// reclaiming the same container again is not a new Peer failure.
 	if err == nil && (!found || node.Metadata["cleanupComplete"] != "true") {
-		err = s.history.saveNodes([]model.Node{{ID: intent.NodeID, AgentID: intent.AgentID, RunID: intent.RunID, Generation: intent.Generation, State: model.NodeFailed, StartedAt: intent.StartedAt, LastSeen: time.Now().UTC(), Error: "Agent supervisor restarted before Peer finalization", Metadata: map[string]string{"runtime": "docker", "cleanupComplete": "true"}}})
+		if intent.TerminalNode != nil {
+			node = *intent.TerminalNode
+		} else {
+			node = model.Node{ID: intent.NodeID, AgentID: intent.AgentID, RunID: intent.RunID, Generation: intent.Generation, State: model.NodeFailed, StartedAt: intent.StartedAt, LastSeen: time.Now().UTC(), Error: "Agent supervisor restarted before Peer finalization", Metadata: map[string]string{"runtime": "docker", "cleanupComplete": "true"}}
+		}
+		err = s.history.saveNodes([]model.Node{node})
 	}
 	s.history.mu.Unlock()
 	if err != nil {
@@ -333,7 +349,7 @@ func (s *Server) readPeerIntent(path string) (peerCreationIntent, error) {
 	if err != nil {
 		return intent, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > 64<<10 {
+	if !info.Mode().IsRegular() || info.Size() > maxPeerIntentBytes {
 		return intent, errors.New("unsafe saved Peer creation intent; retaining evidence")
 	}
 	file, err := os.Open(path)
@@ -341,13 +357,25 @@ func (s *Server) readPeerIntent(path string) (peerCreationIntent, error) {
 		return intent, err
 	}
 	defer file.Close()
-	decoder := json.NewDecoder(io.LimitReader(file, 64<<10))
+	decoder := json.NewDecoder(io.LimitReader(file, maxPeerIntentBytes))
 	if err := decoder.Decode(&intent); err != nil {
 		return intent, err
 	}
 	var trailing any
 	if decoder.Decode(&trailing) != io.EOF || intent.Version != 1 && intent.Version != 2 || intent.AgentID != s.config.ID || intent.NodeID == "" || intent.RunID == "" || !dockerPeerName.MatchString(intent.AttemptName) || intent.ContainerID != "" && !dockerContainerID.MatchString(intent.ContainerID) || intent.Version == 2 && intent.ContainerID != "" && !intent.CreateAttempted {
 		return intent, errors.New("invalid saved Peer creation intent; retaining evidence")
+	}
+	if node := intent.TerminalNode; node != nil {
+		samePeer := node.ID == intent.NodeID && node.AgentID == intent.AgentID && node.RunID == intent.RunID &&
+			node.Generation == intent.Generation && node.StartedAt.Equal(intent.StartedAt)
+		terminal := (node.State == model.NodeStopped || node.State == model.NodeFailed) && node.Metadata["cleanupComplete"] == "true"
+		sameExit := !intent.TerminatedAt.IsZero() && node.LastSeen.Equal(intent.TerminatedAt) &&
+			node.Metadata["stoppedAt"] == intent.TerminatedAt.Format(time.RFC3339Nano)
+		if intent.Version != 2 || !intent.CleanupConfirmed || intent.TerminationID == "" || !samePeer || !terminal || !sameExit {
+			return intent, errors.New("terminal Peer outcome does not match its cleanup receipt")
+		}
+	} else if info.Size() > 64<<10 {
+		return intent, errors.New("saved Peer creation intent exceeds size limit")
 	}
 	return intent, nil
 }

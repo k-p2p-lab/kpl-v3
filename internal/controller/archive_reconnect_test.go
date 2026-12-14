@@ -76,6 +76,89 @@ func TestArchiveReconnectAdmissionIsLocalAndDeduplicated(t *testing.T) {
 	}
 }
 
+func TestArchiveReconnectDoesNotQueuePastShutdownOrRequestCancellation(t *testing.T) {
+	const request = `{"confirmCurrentArchive":true,"allowMissingRuns":true}`
+	t.Run("shutdown", func(t *testing.T) {
+		s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+		lifetime, stop := context.WithCancel(t.Context())
+		s.serveDone = lifetime.Done()
+		stop()
+		if reply := reconnectRequest(s, request); reply.Code != http.StatusServiceUnavailable || s.archiveReconnectState != "" || s.archiveAllowMissing {
+			t.Fatalf("admitted after service cancellation: HTTP %d state=%q", reply.Code, s.archiveReconnectState)
+		}
+	})
+	t.Run("request", func(t *testing.T) {
+		s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.cancelMu.Lock()
+		var once sync.Once
+		defer once.Do(s.cancelMu.Unlock)
+		done := make(chan int, 1)
+		go func() {
+			w := httptest.NewRecorder()
+			s.handleArchiveReconnect(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/result-storage/reconnect", strings.NewReader(request)))
+			done <- w.Code
+		}()
+		waitControllerAdmissionBoundary(t, "handleArchiveReconnect")
+		cancel()
+		select {
+		case code := <-done:
+			if code != http.StatusRequestTimeout || s.archiveReconnectState != "" || s.archiveAllowMissing {
+				t.Fatalf("admitted after request cancellation: HTTP %d state=%q", code, s.archiveReconnectState)
+			}
+		case <-time.After(time.Second):
+			once.Do(s.cancelMu.Unlock)
+			t.Fatalf("canceled request waited for admission and returned HTTP %d", <-done)
+		}
+	})
+}
+
+func TestArchiveReconnectCanceledBeforePinOrIdentityCommit(t *testing.T) {
+	for _, method := range []string{"captureArchiveReconnectRuns", "reconnectArchiveStore"} {
+		t.Run(method, func(t *testing.T) {
+			s, _, prior := reconnectFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var owner sync.Locker = &s.state.persistMu
+			if method == "reconnectArchiveStore" {
+				owner = &s.archiveIdentityInitMu
+			}
+			owner.Lock()
+			var once sync.Once
+			defer once.Do(owner.Unlock)
+			done := make(chan error, 1)
+			go func() {
+				if method == "reconnectArchiveStore" {
+					done <- s.reconnectArchiveStore(ctx, false)
+					return
+				}
+				_, release, err := s.captureArchiveReconnectRuns(ctx)
+				if err == nil {
+					release()
+				}
+				done <- err
+			}()
+			waitControllerAdmissionBoundary(t, method)
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				once.Do(owner.Unlock)
+				t.Fatalf("cancellation waited for unrelated storage lock: %v", <-done)
+			}
+			once.Do(owner.Unlock)
+			after, err := os.ReadFile(filepath.Join(s.config.DataDir, ".archive-store-id"))
+			if err != nil || !bytes.Equal(prior, after) || len(s.resultReadPins) != 0 {
+				t.Fatalf("changed archive identity or leaked pins: %v %v", err, s.resultReadPins)
+			}
+		})
+	}
+}
+
 func TestArchiveReconnectUsesSessionAuthenticationAndCSRF(t *testing.T) {
 	s := New(ServerConfig{DataDir: t.TempDir(), User: "admin", Password: "test-password"}, nil)
 	s.archiveIOCheck = func() { t.Fatal("authenticated reconnect admission performed NAS I/O") }

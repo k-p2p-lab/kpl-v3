@@ -11,7 +11,7 @@ import (
 func preflightFixture(t *testing.T) (*App, *configRunner, Config) {
 	t.Helper()
 	a, runner, _ := configApp(t)
-	c := ConfigDefaults(Config{"KPL_STACK_NAME": "other-stack_2", "KPL_CONTROL_NODE_ID": "control1", "KPL_IMAGE": "registry/team:v3@sha256:" + strings.Repeat("a", 64), "KPL_USER": "operator", "KPL_PASSWORD": "fixture-private", "KPL_MIN_AGENTS": "2"})
+	c := ConfigDefaults(Config{"KPL_STACK_NAME": "other-stack_2", "KPL_CONTROL_NODE_ID": "control1", "KPL_IMAGE": "registry/team:v3@sha256:" + strings.Repeat("a", 64), "KPL_USER": "operator", "KPL_PASSWORD": "fixture-private", "GRAFANA_ADMIN_PASSWORD": "fixture-grafana", "KPL_MIN_AGENTS": "2"})
 	runner.respond = func(ctx context.Context, cmd Command) (string, error) {
 		if !strings.Contains(strings.Join(cmd.Env, "\n"), "DOCKER_CONTEXT=fixture-manager") {
 			t.Fatal("Docker context was lost")
@@ -56,6 +56,36 @@ func TestPreflightNativeReadOnlyAndScopedLabels(t *testing.T) {
 	}
 	if len(runner.calls) != 11 {
 		t.Fatal("subnet check was not added")
+	}
+}
+
+func TestPreflightRequiresGrafanaSettingBeforeClusterChecks(t *testing.T) {
+	for _, configOnly := range []bool{true, false} {
+		a, runner, c := preflightFixture(t)
+		delete(c, "GRAFANA_ADMIN_PASSWORD")
+		err := a.Preflight(t.Context(), c, configOnly)
+		if err == nil || !strings.Contains(err.Error(), "GRAFANA_ADMIN_PASSWORD") || len(runner.calls) != 0 {
+			t.Fatalf("configOnly=%t: missing Grafana setting: error=%v, Docker calls=%d", configOnly, err, len(runner.calls))
+		}
+	}
+}
+
+func TestPeerNetworkCannotReuseAStackManagedOverlay(t *testing.T) {
+	for _, suffix := range []string{"control", "monitoring"} {
+		t.Run(suffix, func(t *testing.T) {
+			a, runner, c := preflightFixture(t)
+			c["KPL_PEER_NETWORK"] = c["KPL_STACK_NAME"] + "_" + suffix
+			if err := a.Preflight(t.Context(), c, true); err == nil || !strings.Contains(err.Error(), "KPL_PEER_NETWORK") {
+				t.Fatalf("config-only preflight accepted a stack network as the external peer network: %v", err)
+			}
+			if len(runner.calls) != 0 {
+				t.Fatal("config-only validation contacted Docker")
+			}
+			c["KPL_PEER_NETWORK"] = "independent-peers"
+			if err := a.Preflight(t.Context(), c, true); err != nil {
+				t.Fatalf("independent peer network rejected: %v", err)
+			}
+		})
 	}
 }
 

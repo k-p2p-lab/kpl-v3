@@ -2,9 +2,19 @@
 
 Based on `github.com/libp2p/go-libp2p-pubsub v0.13.1`. Original licenses, source and tests are retained. `KPL-UPSTREAM-SHA256.json` records every pristine upstream file checksum; differences identify the patches below.
 
+## RandomSub
+
+KPL passes `WithRandomSubDegree` to configure readiness and minimum fanout for each router. The estimated network size remains a separate input. Routers created without the option keep using `RandomSubD`. Leaving a topic now emits the leave callback and trace event.
+
+## Test transport
+
+The shared `getDefaultHosts` test helper listens on loopback TCP to match the KPL transport. With the default multi-transport listeners, local tests could select QUIC and panic in quic-go v0.50.1 session-ticket handling on Go 1.27.4. The change is limited to tests.
+
 ## Score inspection
 
 The `score.go` patch adds an optional `TimedPeerScoreInspectFn` callback with the snapshot timestamp. The extended inspector includes topic `InMesh`, `MeshMessageDeliveriesActive` and `MeshFailurePenalty`, captured under the existing score lock. Callbacks remain asynchronous. Scoring arithmetic and decay are unchanged.
+
+After cancellation, `PubSub.WaitForTimedScoreInspections(ctx)` lets the Peer wait for the last snapshot and all earlier timed callbacks before closing its telemetry queue. The caller's context bounds the wait. Simple and extended inspectors keep their original behavior.
 
 These fields support exact P1, P3 and P3b observations: active mesh delivery penalties can remain after pruning, and capped totals cannot recover the sticky penalty by subtraction. KPL computes weighted components from these snapshots and immutable parameters. The timestamp covers empty snapshots and prevents older callbacks from replacing newer measurements.
 
@@ -25,7 +35,7 @@ The implementation source used for this port is [kmu-comnet/go-libp2p-pubsub, ho
 - With HopWave enabled, default and per-topic message ID callbacks receive the message without mutable propagation/hop fields. This preserves one ID across eager/lazy forwarding, deduplication and IWANT cache lookup even for callbacks that serialize the entire protobuf. Other fields are preserved. Disabled HopWave retains the original callback input; mixed settings require an ID function based only on stable fields.
 - Missing, negative and overflowing counters remain unknown. Unknown counters use full publication forwarding. Wire fields are unauthenticated reports and require compatible instrumentation/settings along the path for interpretation. Protocol IDs remain GossipSub's, as in the fork; unpatched signed-message verifiers do not support the extension.
 
-Modified upstream implementation files are `score.go`, `pubsub.go`, `topic.go`, `gossipsub.go`, `comm.go`, `midgen.go`, `sign.go`, `trace.go` and the four protobuf schema/binding files. KPL adds `hopwave.go`, `mesh_freeze.go`, `mesh_plan.go`, `runtime_params.go`, score/HopWave/lifecycle/mesh/runtime regression tests and the two provenance manifests. The upstream license files are retained unchanged.
+Modified upstream implementation files are `blacklist.go`, `score.go`, `pubsub.go`, `topic.go`, `gossipsub.go`, `comm.go`, `discovery.go`, `randomsub.go`, `rpc_queue.go`, `validation.go`, `midgen.go`, `sign.go`, `trace.go` and the four protobuf schema/binding files. KPL adds `hopwave.go`, `mesh_freeze.go`, `mesh_plan.go`, `runtime_params.go`, score/HopWave/lifecycle/mesh/runtime regression tests and the two provenance manifests. The upstream license files are retained unchanged.
 
 `kpl_hopwave_audit_test.go` covers mesh/fanout/flood recipient parity with disabled, metadata-only and full-forwarding options, hop interval boundaries, lazy recovery, and custom message IDs. `kpl_score_audit_test.go` checks legacy inspector behavior, asynchronous callback ownership and unchanged score/retention arithmetic.
 
@@ -34,10 +44,25 @@ Modified upstream implementation files are `score.go`, `pubsub.go`, `topic.go`, 
 - Failed default GossipSub construction closes its owned address book. PubSub starts the backoff and seen-message cache workers only after option, signature and discovery setup succeeds.
 - A failed or closed address-book event subscription leaves the book available until PubSub cancellation, then closes it exactly once. A closed event stream waits for cancellation without polling. These paths repair resource handling inherited from v0.13.1.
 - Initial heartbeat and direct-peer connection delays stop on context cancellation. Initial direct-peer queue sends also stop on cancellation.
+- PubSub opens streams on existing connections, including after backoff. The event loop registers streams before starting the reader and writer. A failed open rechecks a concurrent identification once and ignores results for a superseded queue. Direct peers, discovery and explicit connections retain their own dialing policies.
+- To reduce simultaneous TCP dials between direct peers, the endpoint with the larger Peer ID waits up to 20 ms from the start of the batch. Initial connections and periodic retries each use one shared deadline. Connector workers recheck connectivity before dialing. Heartbeats and peer exchange have no added timer. Initial requests put immediately eligible calls first. Periodic retries do so when the whole batch fits, preserving the existing selection order under queue pressure.
+- `NewMapBlacklist` still returns the `Blacklist` interface. Its implementation now locks each map independently, so callers using the constructor should use the interface methods. Explicit `MapBlacklist` values remain plain maps for callers who serialize access. `TimeCachedBlacklist` checks expiry and performs insertion under one lock. It removes other expired entries on access at most once per minute, with no permanent cleanup goroutine.
+- Constructor options return errors for invalid heartbeat, direct retry, graft and inspection intervals, invalid cache dimensions and negative queue or message sizes. Subscription buffers and the validation throttle still accept zero capacity.
+- The PubSub event loop checks for cancellation between callbacks. Queued RPCs can no longer repeatedly win the shutdown select while a Peer is draining.
+- A relay handle releases its reference once even when canceled concurrently. Duplicate subscription cancellation leaves the terminal error unchanged. Topic close and event handler cancellation synchronize access to the handler set.
+- Discovery requests waiting for queue space stop on shutdown. Publications using `WithReadiness` respect callback errors and cancellation both with and without a discovery service.
+- An empty outbound RPC queue synchronizes the cancellation wakeup with waiter registration so an idle reader can exit without another RPC. Buffered reads skip cancellation callback registration.
 - Periodic direct-peer reconnects use the bounded connector queue without spawning blocked senders; peers that do not fit are retried on a later eligible heartbeat.
 - Accepted asynchronous validation stops waiting for a full delivery queue on PubSub cancellation, releasing its global throttle even after the router event loop has exited.
+- After cancellation, `PubSub.WaitForMessageTraces(ctx)` waits for routing callbacks, validation workers and asynchronous validation results that can still emit duplicate or rejection traces. Workers stop accepting queued work on cancellation. The caller remains responsible for local publication and subscription handlers. The wait has no effect on validation decisions or delivery during normal operation. See `validation.go` and `kpl_validation_shutdown_test.go`.
 
 `kpl_lifecycle_test.go` covers failed construction, canceled timers and queue waits, and reconnects after queue capacity becomes available. `kpl_lifecycle_audit_test.go` also covers caller-owned Host/router reuse, successful shutdown, repeated queue progress and failed/closed event subscriptions.
+
+## GossipSub control limits
+
+`gossipsub.go` counts only RPCs containing IHAVE or IDONTWANT against the respective per-peer heartbeat limit. Outgoing IDONTWANT lists honor the configured ID limit. A zero ID limit suppresses that control. A zero IDONTWANT TTL retains no IDs. Expiry also releases empty per-peer maps.
+
+Zero PRUNE exchange and opportunistic graft counts select no peers. Backoff cleanup uses two of the router's own heartbeat intervals as slack. Constructor validation rejects unsafe mesh bounds and negative peer or ID limits before applying the configuration. `kpl_control_limits_test.go` covers these behaviors alongside the constructor tests in `kpl_lifecycle_test.go`.
 
 ## Mesh freeze
 

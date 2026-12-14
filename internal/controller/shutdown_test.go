@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -180,6 +181,74 @@ func TestQueueAdmissionStopsBeforeShutdownAcquiresSchedulerLock(t *testing.T) {
 	_, err := server.StartScenario(t.Context(), []byte("name: late admission\nphases: [{action: wait, duration: 1ms}]"))
 	if err == nil || !strings.Contains(err.Error(), "controller is shutting down") {
 		t.Fatalf("late scenario admission: %v", err)
+	}
+}
+
+func TestAnalysisAdmissionStopsBeforeShutdownAcquiresSchedulerLock(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+	batchFixture(t, s, "batch", "run", "completed", 1, 1, 1)
+	lifetime, stop := context.WithCancel(t.Context())
+	s.serveDone = lifetime.Done()
+	stop()
+	defer func() {
+		s.cancelMu.Lock()
+		s.cancelWorkQueueLocked()
+		s.cancelMu.Unlock()
+		s.analysisWorkers.Wait()
+		s.workWorkers.Wait()
+	}()
+	if _, err := s.startAnalysisJob(t.Context(), "run", true); err == nil {
+		t.Error("started Run analysis after shutdown")
+	}
+	if _, err := s.startBatchAnalysis(t.Context(), "batch", true); err == nil {
+		t.Error("started batch analysis after shutdown")
+	}
+	s.requestJournalIndexRecovery("run")
+	if _, busy := s.journalRecovery.Load("run"); busy {
+		t.Error("queued journal recovery after shutdown")
+	}
+	if s.beginRunMetricMaintenance(nil) {
+		s.endRunMetricMaintenance(nil)
+		t.Error("started idle metric maintenance after shutdown")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := s.exportMetricsWithWorker(ctx, &resultSnapshot{result: savedResult{ID: "run"}}); !errors.Is(err, context.Canceled) {
+		t.Errorf("late download metrics request returned %v", err)
+	}
+	if queue := s.state.snapshot().WorkQueue; len(queue) != 0 {
+		t.Errorf("late work reached queue: %+v", queue)
+	}
+}
+
+func TestLegacyAnalysisAdmissionUsesControllerLifetime(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+	resultFixture(t, s, "run", "completed", time.Now())
+	ctx, cancel := context.WithCancel(t.Context())
+	handler := s.apiTestHandler(ctx)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/experiments/run/analysis", nil)
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	s.state.persistMu.Lock()
+	defer func() {
+		cancel()
+		s.state.persistMu.Unlock()
+		<-done
+		s.analysisWorkers.Wait()
+	}()
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(response, request)
+	}()
+	waitControllerAdmissionBoundary(t, "startAnalysisJobExpected")
+	cancel()
+	select {
+	case <-done:
+		if response.Code < 400 || len(s.analysisJobs) != 0 {
+			t.Fatalf("analysis accepted during shutdown, status=%d", response.Code)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("legacy analysis admission ignored Controller shutdown")
 	}
 }
 

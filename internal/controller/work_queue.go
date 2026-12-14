@@ -236,7 +236,7 @@ func (s *Server) wakeAnalysisAgent(agentID string) {
 
 // Caller holds cancelMu. Empty agentID means coalesced status changes.
 func (s *Server) wakeAnalysisAgentLocked(agentID string) {
-	if s.shuttingDown || !s.analysisGroupReady || s.summaryRefreshActive || len(s.queueCleanup) != 0 {
+	if s.queueStoppingLocked() || !s.analysisGroupReady || s.summaryRefreshActive || len(s.queueCleanup) != 0 {
 		return
 	}
 	for _, worker := range s.analysisGroupWorkers {

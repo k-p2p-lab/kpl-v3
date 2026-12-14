@@ -1,10 +1,77 @@
 package pubsub
 
 import (
-	"github.com/libp2p/go-libp2p/core/peer"
+	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+func TestKPLTimedInspectionDrain(t *testing.T) {
+	if err := (&PubSub{}).WaitForTimedScoreInspections(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, first := range []string{"initial", "final"} {
+		t.Run(first, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			scorer := newPeerScore(&PeerScoreParams{DecayInterval: time.Hour})
+			gs := &GossipSubRouter{score: scorer}
+			p := &PubSub{ctx: ctx, rt: gs}
+			gs.p = p
+			entered := make(chan chan struct{}, 2)
+			abort := make(chan struct{})
+			defer close(abort)
+			scorer.inspectPeriod = time.Hour
+			scorer.inspectTimed = func(time.Time, map[peer.ID]*PeerScoreSnapshot) {
+				release := make(chan struct{})
+				entered <- release
+				select {
+				case <-release:
+				case <-abort:
+				}
+			}
+			next := func() chan struct{} {
+				t.Helper()
+				select {
+				case release := <-entered:
+					return release
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed inspector did not start")
+					return nil
+				}
+			}
+			scorer.Start(gs)
+			deadline, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			if err := p.WaitForTimedScoreInspections(deadline); err == nil {
+				t.Fatal("accepted drain before PubSub cancellation")
+			}
+			scorer.inspectScores()
+			initial := next()
+			cancel()
+			final := next()
+			if first == "final" {
+				initial, final = final, initial
+			}
+			close(initial)
+			short, end := context.WithTimeout(deadline, 10*time.Millisecond)
+			defer end()
+			if err := p.WaitForTimedScoreInspections(short); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pending callback did not hold drain: %v", err)
+			}
+			close(final)
+			if err := p.WaitForTimedScoreInspections(deadline); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.WaitForTimedScoreInspections(short); err != nil {
+				t.Fatalf("completed drain returned %v on repeat", err)
+			}
+		})
+	}
+}
 
 func TestKPLTimedInspectionPreservesInternalPenaltyState(t *testing.T) {
 	params := &PeerScoreParams{Topics: map[string]*TopicScoreParams{"t": {TopicWeight: 1, TimeInMeshQuantum: time.Second, MeshMessageDeliveriesThreshold: 5, MeshMessageDeliveriesWeight: -1, MeshFailurePenaltyWeight: -2}}, AppSpecificScore: func(peer.ID) float64 { return 0 }}

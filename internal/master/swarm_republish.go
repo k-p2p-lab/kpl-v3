@@ -17,9 +17,6 @@ func (s *swarm) restartRepublish(ctx context.Context) error {
 	if err := s.loadAnalysisRetirementJournal(ctx); err != nil {
 		return err
 	}
-	if s.config["GRAFANA_ADMIN_PASSWORD"] == "" {
-		return errors.New("GRAFANA_ADMIN_PASSWORD is required")
-	}
 	if err := s.checkPublishContext(); err != nil {
 		return err
 	}

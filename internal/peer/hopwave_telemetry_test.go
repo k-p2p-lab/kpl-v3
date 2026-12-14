@@ -58,7 +58,7 @@ func TestAdaptiveHopwaveMeasurementBoundaries(t *testing.T) {
 }
 
 func TestAdaptiveHopwaveCheckpointAdmissionAndOmissions(t *testing.T) {
-	tel := &telemetry{events: make(chan model.TraceEvent, 4)}
+	tel := &telemetry{events: make(chan *model.TraceEvent, 4)}
 	tel.enableAdaptiveHopwave()
 	tel.startMeasurement(nil) // Occupies the only ordinary queue slot.
 	d := pubsub.HopwaveDecision{

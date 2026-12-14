@@ -34,6 +34,17 @@ function fixture({ request = async () => [], render = async () => {}, schedule =
 }
 const settled = () => new Promise(resolve => setImmediate(resolve));
 
+test('missing batch placeholders cannot be selected as saved comparison inputs', async () => {
+  const f = fixture({ request: async () => [
+    { id:'retained-run', state:'completed', name:'Retained experiment' },
+    { id:'unavailable-run', state:'missing', missing:true, batchId:'batch', iteration:2, name:'Missing experiment' },
+  ] });
+  f.element('#loadResearchRuns').listeners.click();
+  await settled();
+  assert.match(f.element('#researchRuns').innerHTML, /retained-run/);
+  assert.doesNotMatch(f.element('#researchRuns').innerHTML, /unavailable-run/);
+});
+
 async function selectSavedComparison(fixture) {
   fixture.element('#loadResearchRuns').listeners.click();
   await settled();

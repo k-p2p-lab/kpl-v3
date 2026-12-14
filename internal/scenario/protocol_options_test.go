@@ -3,6 +3,7 @@ package scenario
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -108,6 +109,27 @@ func TestHopwaveExampleSurvivesResolutionAndPeerJSON(t *testing.T) {
 		for _, field := range []string{`"hopwave":true`, `"hopwaveFactor":0.5`, `"hopwaveInterval":3`, `"hopwaveStart":"trough"`} {
 			if !bytes.Contains(wire, []byte(field)) {
 				t.Fatalf("Peer config is missing canonical field %s", field)
+			}
+		}
+	}
+}
+
+func TestHopwaveStartPreservesExistingScenarioVersions(t *testing.T) {
+	for version := 1; version <= 5; version++ {
+		for _, start := range []string{"", "crest", "trough"} {
+			setting, want := "", "trough"
+			if start != "" {
+				setting, want = ", hopwaveStart: "+start, start
+			}
+			raw := fmt.Sprintf("version: %d\nname: existing\nphases:\n"+
+				"- {action: join, group: wave, count: 1, node: {gossipsub: {hopwave: true, params: {hopwaveInterval: 3%s}}}}\n", version, setting)
+			spec, err := Parse([]byte(raw))
+			if err != nil {
+				t.Fatalf("version %d start %q: %v", version, start, err)
+			}
+			p := spec.Phases[0].Node.GossipSub.Params
+			if spec.Version != version || p.HopwaveStart != want || *p.HopwaveInterval != 3 {
+				t.Errorf("version %d start %q became version %d start %q I=%d", version, start, spec.Version, p.HopwaveStart, *p.HopwaveInterval)
 			}
 		}
 	}

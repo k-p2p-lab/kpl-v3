@@ -46,7 +46,7 @@ func TestRunDrainRetriesTypedAndLegacyPending(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
-			if err := s.drainAgentTelemetry(ctx, "run", model.Agent{URL: "http://agent"}); err != nil || attempts != 2 {
+			if err := s.drainAgentTelemetry(ctx, "run", model.Agent{URL: "http://agent"}, false); err != nil || attempts != 2 {
 				t.Fatalf("pending failed instead of retrying: attempts=%d, %v", attempts, err)
 			}
 		})
@@ -68,7 +68,7 @@ func TestRunDrainDeadlinePreservesLastRemainingCount(t *testing.T) {
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
-		err := s.drainAgentTelemetry(ctx, "run", model.Agent{URL: "http://agent"})
+		err := s.drainAgentTelemetry(ctx, "run", model.Agent{URL: "http://agent"}, false)
 		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "175 remaining") {
 			t.Fatalf("pending considered complete or evidence lost: %v", err)
 		}
@@ -93,7 +93,7 @@ func TestRunDrainDoesNotRetryUnrelatedFailures(t *testing.T) {
 			_, _ = w.Write([]byte(response))
 			return w.Result(), nil
 		})
-		if err := s.drainAgentTelemetry(context.Background(), "run", model.Agent{URL: "http://agent"}); err == nil || attempts != 1 {
+		if err := s.drainAgentTelemetry(context.Background(), "run", model.Agent{URL: "http://agent"}, false); err == nil || attempts != 1 {
 			t.Fatalf("unrelated failure retried/hidden: %s attempts=%d, %v", response, attempts, err)
 		}
 	}
@@ -173,6 +173,57 @@ func TestResumeTelemetryReceivesFreshCleanupBudget(t *testing.T) {
 			t.Fatalf("fresh final-log budget missing: drained=%v err=%v", drained, err)
 		}
 	})
+}
+
+func TestRetryDrainsPreviousWorkerWithoutHidingCurrentFailures(t *testing.T) {
+	s := newLifecycleTestController(t)
+	agent := model.Agent{ID: "agent", URL: "http://agent", RunDrain: true, Capacity: 10}
+	if _, err := s.state.registerAgent(agent); err != nil {
+		t.Fatal(err)
+	}
+	var firstRun atomic.Pointer[string]
+	var firstCleanup, retryDrains atomic.Int32
+	s.client.Transport = discoveryTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(model.AgentHeartbeat{Agent: agent})
+		case http.MethodPost:
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/runs/"), "/drain")
+			firstRun.CompareAndSwap(nil, &id)
+			if r.URL.Query().Get("cleanupOnly") == "true" {
+				if id == *firstRun.Load() {
+					firstCleanup.Add(1)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			} else if id == *firstRun.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"run_worker_failed","error":"worker exited unexpectedly"}`))
+			} else {
+				retryDrains.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+		return w.Result(), nil
+	})
+	run := queueRun(t, s, appendScenario, 2)
+	s.runs.Wait()
+	previous := persistedExperiment(t, s, run.ID)
+	if previous.State != "failed" || previous.DataState != "incomplete" || !strings.Contains(previous.Error, "worker exited unexpectedly") {
+		t.Fatalf("lost original Run's worker failure: %+v", previous)
+	}
+	retry, err := s.RetryScenarioBatch(t.Context(), run.BatchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.runs.Wait()
+	attempt := persistedExperiment(t, s, retry.ID)
+	old := persistedExperiment(t, s, run.ID)
+	if attempt.State != "completed" || firstCleanup.Load() == 0 || retryDrains.Load() != 2 || old.Error != previous.Error || old.DataState != "incomplete" {
+		t.Fatalf("retry cleanup or isolation failed: retry=%s prior=%s cleanup=%d strict retry drains=%d", attempt.State, old.Error, firstCleanup.Load(), retryDrains.Load())
+	}
 }
 
 func TestRunDrainPendingControlsBatchCompletion(t *testing.T) {

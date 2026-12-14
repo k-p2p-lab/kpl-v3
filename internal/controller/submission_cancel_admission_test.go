@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,11 +12,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func waitSubmissionAdmissionBoundary(t *testing.T) {
+func waitControllerAdmissionBoundary(t *testing.T, method string) {
 	t.Helper()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
@@ -24,13 +26,13 @@ func waitSubmissionAdmissionBoundary(t *testing.T) {
 	stack := make([]byte, 1<<20)
 	for {
 		for _, routine := range strings.Split(string(stack[:runtime.Stack(stack, true)]), "\n\n") {
-			if strings.Contains(routine, "controller.(*Server).submitScenarioFromLibrary(") && (strings.Contains(routine, "contextlock.Lock") || strings.Contains(routine, "contextlock.(*Mutex).") || strings.Contains(routine, "sync.(*Mutex).Lock")) {
+			if strings.Contains(routine, "controller.(*Server)."+method+"(") && (strings.Contains(routine, "contextlock.Lock") || strings.Contains(routine, "contextlock.(*Mutex).") || strings.Contains(routine, "sync.(*Mutex).Lock")) {
 				return
 			}
 		}
 		select {
 		case <-deadline.C:
-			t.Fatal("HTTP submission never reached its serialized admission boundary")
+			t.Fatalf("%s never reached its serialized admission boundary", method)
 		case <-ticker.C:
 		}
 	}
@@ -77,7 +79,7 @@ func TestCanceledSubmissionReleasesAdmissionAndPreservesPublishedReceipt(t *test
 				}
 				finished <- err
 			}()
-			waitSubmissionAdmissionBoundary(t)
+			waitControllerAdmissionBoundary(t, "submitScenarioFromLibrary")
 			// Cancel the Controller lifecycle passed to the handler, while retaining
 			// the actual HTTP connection and its independent request context.
 			cancel()
@@ -120,6 +122,88 @@ func TestCanceledSubmissionReleasesAdmissionAndPreservesPublishedReceipt(t *test
 			waitWorkerRuns(t, s)
 			if !strings.HasPrefix(accepted.ID, "run-request-") {
 				t.Fatalf("recovery changed submission identity: %s", accepted.ID)
+			}
+		})
+	}
+}
+
+func TestCanceledControllerAdmissionReleasesLocksBeforeCommit(t *testing.T) {
+	for _, tc := range []struct{ operation, blocked string }{
+		{"startScenarioRepeated", "scheduler"},
+		{"startScenarioRepeated", "storage"},
+		{"startScenarioRepeated", "library"},
+		{"startScenarioRepeated", "scenario"},
+		{"startAnalysisJobExpected", "scheduler"},
+		{"startAnalysisJobExpected", "storage"},
+		{"startAnalysisJobExpected", "jobs"},
+		{"waitAnalysisJob", "jobs"},
+		{"waitAnalysisJob", "storage"},
+		{"exportMetricsWithWorker", "scheduler"},
+		{"startBatchAnalysisExpected", "scheduler"},
+		{"startBatchAnalysisExpected", "storage"},
+		{"startBatchAnalysisExpected", "jobs"},
+		{"prepareBatchAnalysisJob", "scheduler"},
+		{"prepareBatchAnalysisJob", "jobs"},
+	} {
+		t.Run(tc.operation+"/"+tc.blocked, func(t *testing.T) {
+			s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+			batchFixture(t, s, "batch", "run", "completed", 1, 1, 1)
+			var scenarioID string
+			if tc.blocked == "library" || tc.blocked == "scenario" {
+				item, _ := groupedScenarioFixture(t, s, queueShortScenario)
+				scenarioID = item.ID
+			}
+			mu := map[string]sync.Locker{
+				"scheduler": &s.cancelMu, "storage": &s.state.persistMu,
+				"library": &s.libraryGroupsMu, "scenario": &s.scenarioMu, "jobs": &s.analysisJobMu,
+			}[tc.blocked]
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			var err error
+			mu.Lock()
+			defer func() {
+				cancel()
+				mu.Unlock()
+				<-done
+				s.runs.Wait()
+				s.analysisWorkers.Wait()
+			}()
+			go func() {
+				defer close(done)
+				switch tc.operation {
+				case "startScenarioRepeated":
+					_, err = s.submitScenarioFromLibrary(ctx, []byte(queueShortScenario), 2, "", scenarioID)
+				case "startAnalysisJobExpected":
+					_, err = s.startAnalysisJob(ctx, "run", false)
+				case "waitAnalysisJob":
+					_, err = s.waitAnalysisJob(ctx, "run")
+				case "exportMetricsWithWorker":
+					_, err = s.exportMetricsWithWorker(ctx, &resultSnapshot{result: savedResult{ID: "run"}})
+				case "startBatchAnalysisExpected":
+					_, err = s.startBatchAnalysis(ctx, "batch", false)
+				case "prepareBatchAnalysisJob":
+					job := &batchAnalysisJob{status: batchAnalysisStatus{BatchID: "batch"}}
+					_, _, _, err = s.prepareBatchAnalysisJob(ctx, job)
+				}
+			}()
+			waitControllerAdmissionBoundary(t, tc.operation)
+			cancel()
+			select {
+			case <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("admission returned %v", err)
+				}
+			case <-time.After(300 * time.Millisecond):
+				t.Fatal("admission still waiting after Controller cancellation")
+			}
+			if tc.blocked != "scheduler" {
+				if !s.cancelMu.TryLock() {
+					t.Fatal("scheduler lock was not released")
+				}
+				s.cancelMu.Unlock()
+			}
+			if len(s.state.experiments) != 0 || len(s.analysisJobs) != 0 || len(s.batchAnalysisJobs) != 0 {
+				t.Fatal("canceled admission registered work")
 			}
 		})
 	}

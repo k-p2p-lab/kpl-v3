@@ -446,6 +446,9 @@ func (s *Server) finishRunWorker(ctx context.Context, id string) error {
 		proof, err := s.proveRunReset(id)
 		if err == nil {
 			s.logger.Info("Agent Run reset verified", "id", s.config.ID, "run", id, "reset", proof)
+			if s.history != nil {
+				return s.history.runWorkerFailure(id)
+			}
 		}
 		return err
 	}
@@ -459,12 +462,36 @@ func (s *Server) finishRunWorker(ctx context.Context, id string) error {
 	}
 	defer w.closeMu.Unlock()
 	s.runWorkersMu.Lock()
+	if s.runWorkers[id] != w {
+		s.runWorkersMu.Unlock()
+		// A concurrent drain finished and released this worker while we
+		// waited. Recheck the latest proof before replaying its receipt.
+		if _, err := s.proveRunReset(id); err != nil {
+			return err
+		}
+		if s.history != nil {
+			return s.history.runWorkerFailure(id)
+		}
+		return nil
+	}
 	if w.finalizationError == nil {
 		w.finalizationError = w.failure
 	}
 	w.closing = true
 	s.runWorkersMu.Unlock()
 	if w.process != nil && !w.finalizationDone {
+		if s.history != nil {
+			// The remote finish can execute even if its connection disappears.
+			// A crash during this interval must never turn an unknown outcome
+			// into a successful drain. A confirmed exit replaces this receipt.
+			interrupted := w.finalizationError
+			if interrupted == nil {
+				interrupted = errors.New("Agent restarted before worker finalization was confirmed")
+			}
+			if err := s.history.setRunWorkerFailure(id, interrupted); err != nil {
+				return &runWorkerPendingError{fmt.Errorf("persist worker finalization intent: %w", err)}
+			}
+		}
 		select {
 		case <-w.process.Done():
 			if !w.finishAcknowledged && w.finalizationError == nil {
@@ -500,6 +527,13 @@ func (s *Server) finishRunWorker(ctx context.Context, id string) error {
 		// quiescence. A later ingress/proof failure must not forget that fact or
 		// a real worker failure when this same finalization is retried.
 		w.finalizationDone = true
+	}
+	// Late ingress can still make the resource proof pending. Preserve the
+	// execution result first so a restart during that wait cannot erase it.
+	if s.history != nil {
+		if err := s.history.setRunWorkerFailure(id, w.finalizationError); err != nil {
+			return &runWorkerPendingError{fmt.Errorf("persist worker finalization result: %w", err)}
+		}
 	}
 	w.cancel()
 	w.transport.CloseIdleConnections()

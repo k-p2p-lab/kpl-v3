@@ -219,7 +219,9 @@ func (s *Server) routes(ctx context.Context) http.Handler {
 	mux.HandleFunc("POST /api/v1/result-batches/{batchID}/resume", s.handleBatchResume(ctx, false))
 	mux.HandleFunc("POST /api/v1/result-batches/{batchID}/retry", s.handleBatchResume(ctx, true))
 	mux.HandleFunc("/api/v1/result-batches/", s.handleResultBatchAction)
-	mux.HandleFunc("/api/v1/experiments/", s.handleExperimentAction)
+	mux.HandleFunc("/api/v1/experiments/", func(w http.ResponseWriter, r *http.Request) {
+		s.handleExperimentAction(ctx, w, r)
+	})
 	mux.HandleFunc("/api/v1/analysis-jobs/", s.handleAnalysisJob(ctx))
 	mux.HandleFunc("/api/v1/batch-analysis-jobs/", s.handleBatchAnalysis(ctx))
 	mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
@@ -591,16 +593,16 @@ func (s *Server) handleEventBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.releaseTelemetryDecoder()
-	var batch model.EventBatch
-	if err := decodeJSON(w, r, &batch); err != nil {
+	batch, err := model.DecodeEventBatch(http.MaxBytesReader(w, r.Body, model.MaxEventBatchBytes))
+	if errors.Is(err, model.ErrTooManyEvents) {
+		writeError(w, http.StatusRequestEntityTooLarge, model.ErrTooManyEvents.Error())
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(batch.Events) > model.MaxEventBatchEvents {
-		writeError(w, http.StatusRequestEntityTooLarge, "event batch cannot exceed 5000 events")
-		return
-	}
-	normalizeControllerEventTimes(&batch, time.Now().UTC())
+	batch.ApplyControllerReceipt(time.Now().UTC())
 	if err := batch.ValidateEventSizes(); err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
@@ -615,26 +617,6 @@ func (s *Server) handleEventBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// An Agent emits measurement_terminated only after it has observed process or
-// container exit. Controller receipt is therefore a conservative, comparable
-// upper bound even when Agent host clocks differ.
-func normalizeControllerEventTimes(batch *model.EventBatch, observedAt time.Time) {
-	for index := range batch.Events {
-		event := &batch.Events[index]
-		if event.Type != "measurement_terminated" {
-			continue
-		}
-		if event.Fields == nil {
-			event.Fields = make(map[string]any)
-		}
-		if !event.Timestamp.IsZero() {
-			event.Fields["sourceTimestamp"] = event.Timestamp.UTC().Format(time.RFC3339Nano)
-		}
-		event.Fields["timestampBasis"] = "controller-receipt-upper-bound-v1"
-		event.Timestamp = observedAt
-	}
 }
 
 func (s *Server) handleExperiments(ctx context.Context) http.HandlerFunc {
@@ -729,7 +711,7 @@ func (s *Server) handleExperiments(ctx context.Context) http.HandlerFunc {
 	}
 }
 
-func (s *Server) handleExperimentAction(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleExperimentAction(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/experiments/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) != 2 || parts[0] == "" {
@@ -737,7 +719,7 @@ func (s *Server) handleExperimentAction(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if parts[1] == "analysis" {
-		s.handleResultAnalysis(w, r, parts[0])
+		s.handleResultAnalysis(ctx, w, r, parts[0])
 		return
 	}
 	if parts[1] == "download" {

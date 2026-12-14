@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 )
 
 // Reconnection is explicitly requested by an operator. Admission only updates
@@ -35,13 +37,21 @@ func (s *Server) handleArchiveReconnect(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid archive reconnect request")
 		return
 	}
-	s.cancelMu.Lock()
-	if s.shuttingDown {
+	if err := contextlock.Lock(r.Context(), &s.cancelMu); err != nil {
+		writeError(w, http.StatusRequestTimeout, err.Error())
+		return
+	}
+	if err := contextlock.Lock(r.Context(), &s.archiveStatusMu); err != nil {
+		s.cancelMu.Unlock()
+		writeError(w, http.StatusRequestTimeout, err.Error())
+		return
+	}
+	if s.queueStoppingLocked() {
+		s.archiveStatusMu.Unlock()
 		s.cancelMu.Unlock()
 		writeError(w, http.StatusServiceUnavailable, "controller is shutting down")
 		return
 	}
-	s.archiveStatusMu.Lock()
 	if s.archiveReconnectState != "queued" && s.archiveReconnectState != "running" {
 		s.archiveReconnectState = "queued"
 		s.archiveReconnectError = ""
@@ -89,6 +99,10 @@ type archiveReconnectRun struct {
 func (s *Server) captureArchiveReconnectRuns(ctx context.Context) (runs []archiveReconnectRun, release func(), resultErr error) {
 	var pinned []string
 	release = func() {
+		if len(pinned) == 0 {
+			return
+		}
+		// Pins already acquired must be released even during shutdown.
 		s.state.persistMu.Lock()
 		defer s.state.persistMu.Unlock()
 		for _, id := range pinned {
@@ -103,6 +117,9 @@ func (s *Server) captureArchiveReconnectRuns(ctx context.Context) (runs []archiv
 			release()
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return nil, release, err
+	}
 	parent, err := s.openResultRuns()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, release, nil
@@ -125,7 +142,9 @@ func (s *Server) captureArchiveReconnectRuns(ctx context.Context) (runs []archiv
 			continue
 		}
 		err := func() error {
-			s.state.persistMu.Lock()
+			if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+				return err
+			}
 			defer s.state.persistMu.Unlock()
 			deleted, err := s.state.resultDeletedLocked(id)
 			if err != nil || deleted {
@@ -239,7 +258,7 @@ func (s *Server) reconnectArchiveStore(ctx context.Context, allowMissing bool) e
 	// missing historic run must neither disable unrelated transfers nor become
 	// downloadable or appear Archived merely because its local tails are empty.
 	for id, cause := range missing {
-		if err := s.quarantineMissingArchiveRun(id, cause); err != nil {
+		if err := s.quarantineMissingArchiveRun(ctx, id, cause); err != nil {
 			return &archiveAccessError{kind: "local", err: err}
 		}
 	}
@@ -249,7 +268,9 @@ func (s *Server) reconnectArchiveStore(ctx context.Context, allowMissing bool) e
 	// Coordinate only the final identity commit with first-time initialization.
 	// Existing readers keep their already-open directory descriptors, while the
 	// single archive worker prevents overlapping imports or transfers.
-	s.archiveIdentityInitMu.Lock()
+	if err := contextlock.Lock(ctx, &s.archiveIdentityInitMu); err != nil {
+		return err
+	}
 	defer s.archiveIdentityInitMu.Unlock()
 	current, currentExists, err := readReconnectLocalIdentity(data)
 	if err != nil {
@@ -386,8 +407,10 @@ func (s *Server) verifyArchiveReconnectRun(ctx context.Context, archive *os.Root
 	return missing
 }
 
-func (s *Server) quarantineMissingArchiveRun(id string, cause error) error {
-	s.state.persistMu.Lock()
+func (s *Server) quarantineMissingArchiveRun(ctx context.Context, id string, cause error) error {
+	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+		return err
+	}
 	defer s.state.persistMu.Unlock()
 	local, err := s.analysisDirectory(id)
 	if err != nil {

@@ -167,7 +167,7 @@ func BenchmarkJournalDurableCommit(b *testing.B) {
 					if err := writeAnalysisJSON(root, journalPendingFile, pending); err != nil {
 						b.Fatal(err)
 					}
-					if _, err := recoverJournalAppend(root, db); err != nil {
+					if _, err := recoverJournalAppend(root, db, "run"); err != nil {
 						b.Fatal(err)
 					}
 				} else {
@@ -228,7 +228,7 @@ func BenchmarkJournalCursorProbe(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
-					_, err = recoverJournalAppend(root, db)
+					_, err = recoverJournalAppend(root, db, "run")
 					err = errors.Join(err, db.Close(), root.Close())
 					if err != nil {
 						b.Fatal(err)

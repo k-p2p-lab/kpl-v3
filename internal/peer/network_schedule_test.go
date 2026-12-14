@@ -169,7 +169,7 @@ func TestNetworkScheduleFailurePropagatesThroughPeerRun(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{"time": time.Now().UTC()})
 			return
 		}
-		w.WriteHeader(http.StatusAccepted)
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer endpoint.Close()
 	s := newRunTestServer(t, model.PeerProcessConfig{Node: model.Node{ID: "peer", RunID: "run", Role: "boot"}, ControllerURL: endpoint.URL, AgentURL: endpoint.URL})
@@ -202,7 +202,7 @@ func TestNetworkScheduleReusesStartupClock(t *testing.T) {
 			default:
 			}
 		}
-		w.WriteHeader(http.StatusAccepted)
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer endpoint.Close()
 	s := newRunTestServer(t, model.PeerProcessConfig{Node: model.Node{ID: "peer", RunID: "run", Role: "boot"}, ControllerURL: endpoint.URL, AgentURL: endpoint.URL, APListen: "127.0.0.1:0"})

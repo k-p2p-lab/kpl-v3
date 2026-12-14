@@ -12,6 +12,7 @@ import (
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"golang.org/x/sync/errgroup"
 )
@@ -142,7 +143,7 @@ func (s *Server) executeTopology(ctx context.Context, request model.TopologyRequ
 		if err = s.connectTopologyPeers(ctx, infos); err != nil {
 			return response, err
 		}
-		err = s.waitTopologyReady(ctx, request.Topic, ids)
+		err = s.waitTopologyReady(ctx, request.Topic, ids, infos)
 	}
 	if err != nil {
 		return response, err
@@ -161,13 +162,35 @@ func (s *Server) executeTopology(ctx context.Context, request model.TopologyRequ
 func (s *Server) connectTopologyPeers(ctx context.Context, infos []peer.AddrInfo) error {
 	group, connectCtx := errgroup.WithContext(ctx)
 	group.SetLimit(4)
-	for _, info := range infos {
-		if connectCtx.Err() != nil {
-			break
+	// Give the lower ID a small head start to avoid simultaneous TCP opens.
+	// The entire group shares one window, even with many batches of four.
+	// Both endpoints still dial if the other side hasn't connected.
+	firstDial := time.Now().Add(20 * time.Millisecond)
+	if deadline, ok := ctx.Deadline(); ok && !firstDial.Before(deadline) {
+		firstDial = time.Time{}
+	}
+	local := s.host.ID()
+	// Start our side's dials first. Otherwise four waiting neighbors can
+	// occupy every slot and consume the head start for the rest of the plan.
+	for _, wait := range []bool{false, true} {
+		for _, info := range infos {
+			if connectCtx.Err() != nil {
+				break
+			}
+			if (local > info.ID) != wait {
+				continue
+			}
+			group.Go(func() error {
+				if delay := time.Until(firstDial); wait && delay > 0 && s.host.Network().Connectedness(info.ID) == network.NotConnected {
+					select {
+					case <-connectCtx.Done():
+						return connectCtx.Err()
+					case <-time.After(delay):
+					}
+				}
+				return s.connectTopologyPeer(connectCtx, info)
+			})
 		}
-		group.Go(func() error {
-			return s.connectTopologyPeer(connectCtx, info)
-		})
 	}
 	if err := group.Wait(); err != nil {
 		return err
@@ -175,13 +198,31 @@ func (s *Server) connectTopologyPeers(ctx context.Context, infos []peer.AddrInfo
 	return ctx.Err()
 }
 
-func (s *Server) waitTopologyReady(ctx context.Context, topic string, peers []peer.ID) error {
+func (s *Server) waitTopologyReady(ctx context.Context, topic string, peers []peer.ID, infos []peer.AddrInfo) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+	const reconnectInterval = 500 * time.Millisecond
+	reconnectAt := time.Now().Add(reconnectInterval)
 	for {
 		err := s.pubsub.ValidateMeshPlan(ctx, topic, peers)
 		if !errors.Is(err, pubsub.ErrMeshPlanNotReady) {
 			return err
+		}
+		// A successful dial can disappear before PubSub learns the remote
+		// subscription. Explicit plans work even with discovery disabled.
+		if time.Now().After(reconnectAt) {
+			var lost []peer.AddrInfo
+			for _, info := range infos {
+				if s.host.Network().Connectedness(info.ID) == network.NotConnected {
+					lost = append(lost, info)
+				}
+			}
+			if len(lost) > 0 {
+				if err := s.connectTopologyPeers(ctx, lost); err != nil {
+					return err
+				}
+			}
+			reconnectAt = time.Now().Add(reconnectInterval)
 		}
 		select {
 		case <-ctx.Done():

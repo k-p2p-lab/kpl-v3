@@ -455,10 +455,18 @@ func TestDockerCleanupReportsDaemonFailuresAndAcceptsAbsence(t *testing.T) {
 	if id != fakeContainerID || apiURL != "" {
 		t.Fatalf("cleanup failure must retain retry target, got ID %q and URL %q", id, apiURL)
 	}
+	if strings.Count(err.Error(), id) != 1 || !strings.Contains(err.Error(), "daemon unavailable during rm") {
+		t.Fatalf("cleanup must identify the failed removal once: %v", err)
+	}
 	d, _ = fakeDocker(t, map[string]string{"FAIL": "create,rm"})
 	id, _, err = d.create(context.Background(), node, config)
 	if !errors.Is(err, errDockerCleanup) || !dockerPeerName.MatchString(id) {
 		t.Fatalf("failed create must retain attempt name for cleanup retry, got ID %q and error %v", id, err)
+	}
+	// The daemon also echoes the name in its own "No such object" response.
+	if !errors.Is(err, errDockerCreateUncertain) || strings.Count(err.Error(), errDockerCreateUncertain.Error()) != 1 ||
+		strings.Count(err.Error(), "exact Peer attempt "+id) != 1 || !strings.Contains(err.Error(), "No such object: "+id) {
+		t.Fatalf("the cleanup cause must describe the uncertain attempt once: %v", err)
 	}
 	d, _ = fakeDocker(t, map[string]string{"MISSING": "1"})
 	if err := d.remove(context.Background(), fakeContainerID); err != nil {

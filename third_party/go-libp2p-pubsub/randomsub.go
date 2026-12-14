@@ -2,6 +2,7 @@ package pubsub
 
 import (
 	"context"
+	"fmt"
 	"math"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -26,14 +27,38 @@ func NewRandomSub(ctx context.Context, h host.Host, size int, opts ...Option) (*
 	return NewPubSub(ctx, h, rt, opts...)
 }
 
-// RandomSubRouter is a router that implements a random propagation strategy.
-// For each message, it selects the square root of the network size peers, with a min of RandomSubD,
-// and forwards the message to them.
+// WithRandomSubDegree sets the minimum RandomSub fanout for this router.
+// Callers that omit it retain the package default, RandomSubD.
+func WithRandomSubDegree(degree int) Option {
+	return func(p *PubSub) error {
+		rs, ok := p.rt.(*RandomSubRouter)
+		if !ok {
+			return fmt.Errorf("WithRandomSubDegree requires the RandomSub router")
+		}
+		if degree <= 0 {
+			return fmt.Errorf("RandomSub degree must be positive")
+		}
+		rs.degree = degree
+		return nil
+	}
+}
+
+// RandomSubRouter forwards each message to a random subset of peers.
+// The target is the larger of the minimum degree and the rounded-up
+// square root of the estimated network size, capped by available peers.
 type RandomSubRouter struct {
 	p      *PubSub
 	peers  map[peer.ID]protocol.ID
 	size   int
+	degree int
 	tracer *pubsubTracer
+}
+
+func (rs *RandomSubRouter) minDegree() int {
+	if rs.degree > 0 {
+		return rs.degree
+	}
+	return RandomSubD
 }
 
 func (rs *RandomSubRouter) Protocols() []protocol.ID {
@@ -75,15 +100,16 @@ func (rs *RandomSubRouter) EnoughPeers(topic string, suggested int) bool {
 		}
 	}
 
+	degree := rs.minDegree()
 	if suggested == 0 {
-		suggested = RandomSubD
+		suggested = degree
 	}
 
 	if fsPeers+rsPeers >= suggested {
 		return true
 	}
 
-	if rsPeers >= RandomSubD {
+	if rsPeers >= degree {
 		return true
 	}
 
@@ -123,8 +149,7 @@ func (rs *RandomSubRouter) Publish(msg *Message) {
 		}
 	}
 
-	if len(rspeers) > RandomSubD {
-		target := RandomSubD
+	if target := rs.minDegree(); len(rspeers) > target {
 		sqrt := int(math.Ceil(math.Sqrt(float64(rs.size))))
 		if sqrt > target {
 			target = sqrt
@@ -166,5 +191,5 @@ func (rs *RandomSubRouter) Join(topic string) {
 }
 
 func (rs *RandomSubRouter) Leave(topic string) {
-	rs.tracer.Join(topic)
+	rs.tracer.Leave(topic)
 }

@@ -276,7 +276,7 @@ func (s *Server) beginRunMetricMaintenance(slot *workSlot) bool {
 func (s *Server) beginRunMetricMaintenanceWithCancel(slot *workSlot, idleCancel context.CancelFunc) bool {
 	s.cancelMu.Lock()
 	defer s.cancelMu.Unlock()
-	if s.shuttingDown || s.summaryRefreshActive {
+	if s.queueStoppingLocked() || s.summaryRefreshActive {
 		return false
 	}
 	if slot == nil {

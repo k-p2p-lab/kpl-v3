@@ -106,7 +106,7 @@ func (a *researchAccumulator) projectMessage(ctx context.Context, key messageMet
 			seconds = delivery.latencyMS / 1000
 		} else if detail := delivery.research; detail != nil {
 			pub := a.publications[key]
-			if !pub.at.IsZero() && !delivery.timestamp.IsZero() && (pub.synchronized && detail.synchronized || pub.agent != "" && pub.agent == delivery.agentID) {
+			if !pub.at.IsZero() && !delivery.timestamp.IsZero() && pub.comparableClock(detail.clock, delivery.agentID) {
 				seconds = delivery.timestamp.Sub(pub.at).Seconds()
 			}
 		}

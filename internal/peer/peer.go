@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -42,11 +43,13 @@ type Server struct {
 	pubsub            *pubsub.PubSub
 	topics            map[string]*pubsub.Topic
 	subs              []*pubsub.Subscription
+	consumersDone     chan struct{}
 	relays            []pubsub.RelayCancelFunc
 	scoreMu           sync.RWMutex
 	scoreObservedAt   time.Time
 	scoreSample       *model.PeerScoreSample
 	peerScores        map[string]float64
+	scorePeerIDs      map[peer.ID]string
 	bandwidth         *bandwidthReporter
 	telemetry         *telemetry
 	logger            *slog.Logger
@@ -143,15 +146,16 @@ func newServer(ctx context.Context, config model.PeerProcessConfig, logger *slog
 	if err != nil {
 		return nil, fmt.Errorf("create identity: %w", err)
 	}
-	options, err := hostOptions(config.NodeConfig)
-	if err != nil {
-		return nil, err
-	}
-	options = append(options, libp2p.Identity(identity), libp2p.ListenAddrStrings(config.P2PListen))
+	// Parse before hostOptions starts the connection and resource managers.
 	address, err := multiaddr.NewMultiaddr(config.P2PListen)
 	if err != nil {
 		return nil, fmt.Errorf("Docker P2P address: %w", err)
 	}
+	options, err := hostOptions(config.NodeConfig)
+	if err != nil {
+		return nil, err
+	}
+	options = append(options, libp2p.Identity(identity))
 	// Overlay containers can also have a host-local docker_gwbridge
 	// address. Neither that address nor observed NAT/relay addresses
 	// should enter Identify or the bootstrap registry for this peer.
@@ -160,7 +164,7 @@ func newServer(ctx context.Context, config model.PeerProcessConfig, logger *slog
 	}))
 	bandwidth := newBandwidthReporter()
 	options = append(options, libp2p.BandwidthReporter(bandwidth))
-	h, err := libp2p.New(options...)
+	h, err := newListeningHost(address, options...)
 	if err != nil {
 		return nil, fmt.Errorf("create libp2p host: %w", err)
 	}
@@ -189,6 +193,21 @@ func newServer(ctx context.Context, config model.PeerProcessConfig, logger *slog
 	return server, nil
 }
 
+// With go-libp2p v0.41.1, a bind failure inside New can leave the host's
+// background workers running. Take ownership before binding so a failed
+// listen has the same teardown as a later DHT initialization failure.
+func newListeningHost(address multiaddr.Multiaddr, options ...libp2p.Option) (host.Host, error) {
+	h, err := libp2p.New(append(options, libp2p.NoListenAddrs)...)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.Network().Listen(address); err != nil {
+		_ = h.Close()
+		return nil, err
+	}
+	return h, nil
+}
+
 func (s *Server) Run(parentCtx context.Context) (runErr error) {
 	// Record the subscription boundary before cancellation reaches PubSub.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parentCtx))
@@ -215,9 +234,14 @@ func (s *Server) Run(parentCtx context.Context) (runErr error) {
 		if attackDone != nil {
 			runErr = errors.Join(runErr, <-attackDone)
 		}
-		if s.attacks != nil && s.pubsub != nil {
+		if s.pubsub != nil {
 			drainCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-			runErr = errors.Join(runErr, s.finishAttackRuntime(drainCtx))
+			if err := s.drainPubSubCallbacks(drainCtx); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("drain PubSub callbacks: %w", err))
+			}
+			if err := s.pubsub.WaitForTimedScoreInspections(drainCtx); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("drain peer score inspections: %w", err))
+			}
 			stop()
 		}
 		s.Close()
@@ -290,7 +314,7 @@ func (s *Server) Run(parentCtx context.Context) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("listen on peer api: %w", err)
 	}
-	if err := s.reportStatus(ctx, model.NodeReady, ""); err != nil {
+	if err := s.reportInitialReady(ctx); err != nil {
 		_ = listener.Close()
 		return fmt.Errorf("report ready status: %w", err)
 	}
@@ -314,6 +338,23 @@ func (s *Server) Run(parentCtx context.Context) (runErr error) {
 		return nil
 	}
 	return err
+}
+
+func (s *Server) drainPubSubCallbacks(ctx context.Context) error {
+	if s.attacks != nil {
+		if err := s.finishAttackRuntime(ctx); err != nil {
+			return err
+		}
+	}
+	if err := s.pubsub.WaitForMessageTraces(ctx); err != nil || s.consumersDone == nil {
+		return err
+	}
+	select {
+	case <-s.consumersDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) startPubSub(ctx context.Context) error {
@@ -366,7 +407,6 @@ func (s *Server) startPubSub(ctx context.Context) error {
 			ps, err = pubsub.NewFloodSub(ctx, s.host, options...)
 		}
 	case "randomsub":
-		pubsub.RandomSubD = *config.RandomDegree
 		ps, err = pubsub.NewRandomSub(ctx, s.host, *config.RandomNetworkSize, options...)
 	default:
 		return fmt.Errorf("unknown pubsub router %q", config.Router)
@@ -408,8 +448,21 @@ func (s *Server) startPubSub(ctx context.Context) error {
 	}
 	// Start consumers only after every subscription and the source start event
 	// are established. Already buffered messages remain available to Next.
-	for i, topicName := range subscribedTopics {
-		go s.consume(ctx, topicName, s.subs[i])
+	if len(subscribedTopics) != 0 {
+		// A Next call may already have returned a message when cancellation
+		// arrives. Let its delivery trace finish before sealing telemetry.
+		done := make(chan struct{})
+		s.consumersDone = done
+		var pending atomic.Int64
+		pending.Store(int64(len(subscribedTopics)))
+		for i, topicName := range subscribedTopics {
+			go func() {
+				s.consume(ctx, topicName, s.subs[i])
+				if pending.Add(-1) == 0 {
+					close(done)
+				}
+			}()
+		}
 	}
 	if config.Discovery == nil && strings.TrimSpace(s.config.ControllerURL) != "" {
 		go s.discoveryLoop(ctx)
@@ -605,6 +658,18 @@ func addrInfo(node bootstrapNode) (peer.AddrInfo, error) {
 		return peer.AddrInfo{}, fmt.Errorf("bootstrap node has no valid address")
 	}
 	return info, nil
+}
+
+// A lost response to the initial status update must not immediately tear down
+// an otherwise ready Peer. The Agent accepts repeated status observations of
+// the same incarnation. Periodic updates already have their own next tick.
+func (s *Server) reportInitialReady(ctx context.Context) error {
+	err := s.reportStatus(ctx, model.NodeReady, "")
+	var requestErr *url.Error
+	if ctx.Err() == nil && errors.As(err, &requestErr) && requestErr.Timeout() {
+		return s.reportStatus(ctx, model.NodeReady, "")
+	}
+	return err
 }
 
 func (s *Server) statusLoop(ctx context.Context) {

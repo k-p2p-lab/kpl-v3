@@ -10,11 +10,10 @@ import (
 
 // Use the actual mesh activation flag and sticky P3b counter. Deriving them
 // from TimeInMesh or the capped total is incorrect after prune/disconnection.
-func weightedPeerScore(config model.PeerScoreConfig, snapshot *pubsub.PeerScoreSnapshot) (map[string]float64, bool) {
+func weightedPeerScore(config model.PeerScoreConfig, snapshot *pubsub.PeerScoreSnapshot, values map[string]float64) bool {
 	if snapshot == nil {
-		return nil, false
+		return false
 	}
-	values := make(map[string]float64, len(model.ScoreComponentKeys))
 	for _, key := range model.ScoreComponentKeys {
 		values[key] = 0
 	}
@@ -49,10 +48,10 @@ func weightedPeerScore(config model.PeerScoreConfig, snapshot *pubsub.PeerScoreS
 	values["total"] = snapshot.Score
 	for _, value := range values {
 		if !model.FiniteScore(value) {
-			return nil, false
+			return false
 		}
 	}
-	return values, true
+	return true
 }
 
 func (s *Server) recordDetailedPeerScores(sampledAt time.Time, scores map[peer.ID]*pubsub.PeerScoreSnapshot) {
@@ -64,17 +63,28 @@ func (s *Server) recordDetailedPeerScores(sampledAt time.Time, scores map[peer.I
 	if err != nil || interval <= 0 {
 		return
 	}
-	sample := &model.PeerScoreSample{ObservedAt: s.telemetry.adjustTimestamp(sampledAt), IntervalSeconds: interval.Seconds(), Components: make(map[string]model.ScoreStatistic)}
+	s.scoreMu.RLock()
+	previousIDs := s.scorePeerIDs
+	s.scoreMu.RUnlock()
+	sample := &model.PeerScoreSample{ObservedAt: s.telemetry.adjustTimestamp(sampledAt), IntervalSeconds: interval.Seconds(), Components: make(map[string]model.ScoreStatistic, len(model.ScoreComponentKeys))}
 	for _, key := range model.ScoreComponentKeys {
 		sample.Components[key] = model.ScoreStatistic{}
 	}
 	totals := make(map[string]float64, len(scores))
+	// Reuse base58 text only across consecutive observations. Published
+	// maps are immutable and departed peers leave the cache with this sample.
+	ids := make(map[peer.ID]string, len(scores))
+	values := make(map[string]float64, len(model.ScoreComponentKeys))
 	for id, score := range scores {
 		if score != nil && model.FiniteScore(score.Score) {
-			totals[id.String()] = score.Score
+			text, ok := previousIDs[id]
+			if !ok {
+				text = id.String()
+			}
+			ids[id] = text
+			totals[text] = score.Score
 		}
-		values, valid := weightedPeerScore(*config.Score, score)
-		if !valid {
+		if !weightedPeerScore(*config.Score, score, values) {
 			continue
 		}
 		for key, value := range values {
@@ -96,6 +106,7 @@ func (s *Server) recordDetailedPeerScores(sampledAt time.Time, scores map[peer.I
 		sample.Sequence = s.scoreSample.Sequence + 1
 	}
 	s.scoreObservedAt, s.peerScores, s.scoreSample = sampledAt, totals, sample
+	s.scorePeerIDs = ids
 	// Emit only one bounded event per observer per inspection. The full matrix
 	// would scale with every observer-peer pair and distort busy experiments.
 	s.telemetry.emitObserved(func(controllerClockReading) (model.TraceEvent, bool) {

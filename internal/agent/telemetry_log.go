@@ -24,32 +24,70 @@ const telemetryFormatData = `{"format":"kpl-telemetry-jsonl-v1"}`
 const telemetryAckFrameBytes = 16
 const telemetryAckMagic = 0x4b504c31
 
+type telemetryWrite struct {
+	data    []byte
+	records []telemetryRecord
+}
+
+// The queue counts encoded event bytes, excluding JSONL separators.
+func (w telemetryWrite) size() int64 {
+	return int64(len(w.data) - len(w.records))
+}
+
+type telemetryLogEncoder struct {
+	telemetryWrite
+	eventEnd int
+}
+
+func (w *telemetryLogEncoder) Write(p []byte) (int, error) {
+	if len(p) > w.eventEnd-len(w.data) {
+		return 0, fmt.Errorf("encoded telemetry event exceeds %d-byte batch limit", model.MaxEventBatchBytes)
+	}
+	if len(p) > (64<<20)-len(w.data) {
+		return 0, errors.New("telemetry segment exceeds size limit")
+	}
+	if w.data == nil && cap(w.records) > 1 && len(p) <= 4<<10 {
+		// Estimate storage from the first line, allowing for growth of
+		// sequence numbers and IDs. Cap speculative allocation at 1 MiB.
+		line := len(p) + len(p)/16
+		w.data = make([]byte, 0, min(line*min(cap(w.records), model.MaxEventBatchEvents), 1<<20))
+	}
+	w.data = append(w.data, p...)
+	return len(p), nil
+}
+
+// Prepare a complete, validated batch before taking eventsMu. Never encode
+// the same event again between checking its size and making it durable.
+func encodeTelemetryWrite(events []model.TraceEvent, limit int) (telemetryWrite, error) {
+	var w telemetryLogEncoder
+	w.records = make([]telemetryRecord, 0, len(events))
+	encoder := json.NewEncoder(&w)
+	for i := range events {
+		offset := len(w.data)
+		w.eventEnd = offset + limit + 1 // Allow the JSONL newline.
+		if err := encoder.Encode(&events[i]); err != nil {
+			return telemetryWrite{}, err
+		}
+		size := len(w.data) - offset - 1 // Encoder includes the JSONL newline.
+		w.records = append(w.records, telemetryRecord{offset: int64(offset), size: size, runID: events[i].RunID})
+	}
+	return w.telemetryWrite, nil
+}
+
 // Reuse an append-only segment instead of creating a payload file and replacing
 // a cursor inode for every small Peer batch. Only one bounded segment stays open
 // logically; file descriptors are closed after each write.
-func (spool *telemetrySpool) appendLog(events []model.TraceEvent) error {
+func (spool *telemetrySpool) appendLog(w telemetryWrite) error {
+	if spool == nil || len(w.records) == 0 {
+		return nil
+	}
+	if err := spool.finishCleanup(); err != nil {
+		return err
+	}
 	if err := spool.ensureLogFormat(); err != nil {
 		return err
 	}
-	data := make([]byte, 0)
-	records := make([]telemetryRecord, 0, len(events))
-	var bytes int64
-	for _, event := range events {
-		encoded, err := json.Marshal(event)
-		if err != nil {
-			return err
-		}
-		if len(encoded) > model.MaxEventBatchBytes {
-			return errors.New("telemetry event exceeds size limit")
-		}
-		records = append(records, telemetryRecord{offset: int64(len(data)), size: len(encoded), runID: event.RunID})
-		data = append(data, encoded...)
-		data = append(data, '\n')
-		bytes += int64(len(encoded))
-	}
-	if len(data) > 64<<20 {
-		return errors.New("telemetry segment exceeds size limit")
-	}
+	data, records := w.data, w.records
 	segment := spool.active
 	if segment != nil && segment.size+int64(len(data)) > telemetrySegmentBytes {
 		spool.active = nil
@@ -64,7 +102,13 @@ func (spool *telemetrySpool) appendLog(events []model.TraceEvent) error {
 	if segment == nil {
 		stamp := max(time.Now().UnixNano(), spool.lastStamp+1)
 		segment = &telemetrySegment{name: fmt.Sprintf("%020d-%s.jsonl", stamp, rand.Text())}
-		if err := writeTelemetryFile(filepath.Join(spool.directory, segment.name), data); err != nil {
+		published, err := writeTelemetryFileWithPublication(filepath.Join(spool.directory, segment.name), data)
+		if err != nil {
+			if published {
+				// This batch was refused. Remove its installed segment before
+				// a retry writes another, or before reporting an empty spool.
+				spool.cleanup = segment
+			}
 			return err
 		}
 		spool.lastStamp = stamp
@@ -78,10 +122,10 @@ func (spool *telemetrySpool) appendLog(events []model.TraceEvent) error {
 		records[i].segment = segment
 		records[i].offset += segment.size
 	}
-	segment.count += len(events)
+	segment.count += len(records)
 	segment.size += int64(len(data))
 	spool.records = append(spool.records, records...)
-	spool.bytes += bytes
+	spool.bytes += w.size()
 	return nil
 }
 
@@ -278,14 +322,14 @@ func (spool *telemetrySpool) releaseIdleLog() error {
 	}
 	for _, record := range spool.records {
 		if strings.HasSuffix(record.segment.name, ".jsonl") {
-			return nil
+			// A restored queue can contain an unacknowledged JSONL segment
+			// without its marker. Protect it before returning from startup,
+			// even if this Agent never receives another batch.
+			return spool.ensureLogFormat()
 		}
 	}
-	if spool.cleanup != nil {
-		if err := spool.removeSegment(spool.cleanup); err != nil {
-			return err
-		}
-		spool.cleanup = nil
+	if err := spool.finishCleanup(); err != nil {
+		return err
 	}
 	if spool.active != nil {
 		if spool.active.ack != spool.active.count {
@@ -296,16 +340,11 @@ func (spool *telemetrySpool) releaseIdleLog() error {
 		}
 		spool.active = nil
 	}
-	if err := os.Remove(filepath.Join(spool.directory, telemetryFormatMarker)); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			spool.formatReady = false
-			return nil
-		}
+	if err := os.Remove(filepath.Join(spool.directory, telemetryFormatMarker)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := syncTelemetryDirectory(spool.directory); err != nil {
-		return err
-	}
+	// The name is gone even if syncing the directory fails. Another append
+	// must reinstall it, and another cleanup must retry the directory sync.
 	spool.formatReady = false
-	return nil
+	return syncTelemetryDirectory(spool.directory)
 }

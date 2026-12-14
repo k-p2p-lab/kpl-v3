@@ -212,6 +212,83 @@ func TestArchiveImportRejectsInvalidOptionalMetadataBeforePublication(t *testing
 	}
 }
 
+func TestArchiveImportRetriesIncompleteNoteRestore(t *testing.T) {
+	const id = "import-identity"
+	note := []byte(`{"runId":"import-identity","text":"final note","revision":"saved","updatedAt":"2026-01-01T00:00:00Z"}`)
+	for _, tc := range []struct {
+		name    string
+		damaged []byte
+	}{
+		{"missing", nil},
+		{"wrong size", bytes.ReplaceAll(note, []byte("final note"), []byte("old"))},
+		{"wrong checksum", bytes.ReplaceAll(note, []byte("final note"), []byte("stale note"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, remote, write := archiveImportMetadataFixture(t, false)
+			write([]byte(`{"id":"import-identity","state":"completed"}`))
+			writeArchiveImportOptionalMetadata(t, remote, false, resultNoteFile, note)
+			var err error
+			if tc.damaged == nil {
+				err = remote.Remove(resultNoteFile)
+			} else {
+				err = remote.WriteFile(resultNoteFile, tc.damaged, 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstErr := s.importArchivedRuns(t.Context())
+			_, localErr := os.Stat(filepath.Join(s.config.DataDir, currentRunsDirectory, id))
+			if err := remote.WriteFile(resultNoteFile, note, 0600); err != nil {
+				t.Fatal(err)
+			}
+			restarted := New(s.config, nil)
+			if err := restarted.importArchivedRuns(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := restarted.resultNote(id, nil, "")
+			if firstErr == nil || !os.IsNotExist(localErr) || err != nil || got.Text != "final note" {
+				t.Fatalf("initial import=%v local=%v restored note=%q read=%v", firstErr, localErr, got.Text, err)
+			}
+		})
+	}
+}
+
+func TestArchiveImportKeepsDeclaredMetadataObject(t *testing.T) {
+	const id = "import-identity"
+	const object = "scenario-v1.yaml"
+	s, remote, write := archiveImportMetadataFixture(t, false)
+	write([]byte(`{"id":"import-identity","state":"completed"}`))
+	manifest, err := readRunArchive(remote, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenario := manifest.Files["scenario.yaml"]
+	scenario.Object = object
+	manifest.Files["scenario.yaml"] = scenario
+	if err := remote.Rename("scenario.yaml", object); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRunArchive(remote, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.importArchivedRuns(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	local, err := s.analysisDirectory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	restored, err := readRunArchive(local, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := local.ReadFile("scenario.yaml")
+	if err != nil || int64(len(data)) != scenario.Size || restored.Files["scenario.yaml"].Object != object {
+		t.Fatalf("restored scenario bytes=%d object=%q err=%v", len(data), restored.Files["scenario.yaml"].Object, err)
+	}
+}
+
 func TestArchiveImportKeepsOptionalPendingJobBytesAndReaderSemantics(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		for _, state := range []string{"queued", "running"} {

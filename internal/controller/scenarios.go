@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 )
 
@@ -342,7 +344,13 @@ func (s *Server) listSavedScenarios() ([]savedScenarioSummary, error) {
 }
 
 func (s *Server) getSavedScenario(id string) (savedScenario, error) {
-	s.scenarioMu.Lock()
+	return s.getSavedScenarioContext(context.Background(), id)
+}
+
+func (s *Server) getSavedScenarioContext(ctx context.Context, id string) (savedScenario, error) {
+	if err := contextlock.Lock(ctx, &s.scenarioMu); err != nil {
+		return savedScenario{}, err
+	}
 	defer s.scenarioMu.Unlock()
 	root, err := s.openScenarioDirectory(false)
 	if errors.Is(err, os.ErrNotExist) {

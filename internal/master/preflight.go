@@ -16,7 +16,7 @@ func (a *App) Preflight(ctx context.Context, cfg Config, configOnly bool) error 
 		c[key] = value
 	}
 	ConfigDefaults(c)
-	for _, key := range []string{"KPL_CONTROL_NODE_ID", "KPL_IMAGE", "KPL_USER", "KPL_PASSWORD"} {
+	for _, key := range []string{"KPL_CONTROL_NODE_ID", "KPL_IMAGE", "KPL_USER", "KPL_PASSWORD", "GRAFANA_ADMIN_PASSWORD"} {
 		if c[key] == "" {
 			return fmt.Errorf("set %s before checking deployment", key)
 		}

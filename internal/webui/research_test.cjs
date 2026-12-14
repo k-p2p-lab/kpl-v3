@@ -29,6 +29,85 @@ const entry = (series, label, values, params = {}) => ({
   params,
   analysis: analysis(series + label, values),
 });
+
+test("the p filter applies to comparison axes, default baseline and distribution overlays", () => {
+  const excluded = entry("A", "p10", { frt: 10 });
+  const included = entry("B", "p20", { frt: 2 });
+  excluded.analysis.research.hopCDF = [{ x: 2, y: 1 }];
+  included.analysis.research.hopCDF = [{ x: 1, y: 1 }];
+  const charts = C.buildCharts([excluded, included], { p: 20 });
+  const repeat = charts.find(chart => chart.id === "repeat-frt");
+  assert.deepEqual(repeat.xTicks, ["p20"]);
+  assert.deepEqual(repeat.series.map(s => s.name), ["B"]);
+  assert.equal(charts.find(chart => chart.id === "compare-difference").series[0].points[0].y, 0);
+  for (const chart of charts.filter(chart => chart.id.startsWith("overlay-"))) {
+    assert.deepEqual(chart.series.map(s => s.name), ["B / p20"]);
+    assert.doesNotMatch(chart.source, /Ap10/);
+  }
+  assert.throws(() => C.buildCharts([excluded, included], { p: 0 }), /p=0/);
+});
+
+test("empty repeated-run distributions do not halve observed probabilities or fitted densities", () => {
+  const measured = entry("S", "4-8-12", {});
+  const missing = entry("S", "4-8-12", {});
+  const keys = ["degreeDistribution", "hopPDF", "hopCDF", "eagerCDF", "lazyCDF"];
+  for (const key of keys) {
+    measured.analysis.research[key] = [{ x: 1, y: 1 }];
+    missing.analysis.research[key] = [];
+  }
+  measured.analysis.research.degreeFit.density = [{ x: 1, y: 0.8 }];
+  missing.analysis.research.degreeFit = { status: "insufficient distinct degrees", density: [] };
+  const charts = C.buildCharts([measured, missing]);
+  for (const key of keys) {
+    assert.equal(charts.find(c => c.id === `overlay-${key}-raw`).series[0].points[0].y, 1, key);
+  }
+  const fit = charts.find(c => c.id === "degree-observed-fit-prediction-0");
+  assert.equal(fit.series[0].points[0].y, 1);
+  assert.equal(fit.series[1].points[0].y, 0.8);
+});
+
+test("zero eligible receipts contribute to a repeated-run CDF, absent population does not", () => {
+  const reached = entry("S", "case", { reachability: 1 });
+  reached.analysis.research.eligiblePopulation = 4;
+  const missed = entry("S", "case", { reachability: 0 });
+  missed.analysis.research.eligiblePopulation = 4;
+  missed.analysis.metrics.duplicates = 0;
+  const unavailable = entry("S", "case", {});
+  unavailable.analysis.research.eligiblePopulation = 0;
+  for (const key of ["propagationCDF", "duplicateCDF"]) {
+    reached.analysis.research[key] = [{ x: 1, y: 1 }];
+    missed.analysis.research[key] = [];
+    unavailable.analysis.research[key] = [];
+  }
+  const charts = C.buildCharts([reached, missed, unavailable]);
+  for (const key of ["propagationCDF", "duplicateCDF"]) {
+    const points = charts.find(c => c.id === `overlay-${key}-raw`).series[0].points;
+    assert.equal(points.at(-1).y, 0.5, key);
+  }
+});
+
+test("fitted densities interpolate within each run's sampled degree range", () => {
+  const inputs = [entry("S", "4-8-12", {}), entry("S", "4-8-12", {})];
+  inputs[0].analysis.research.degreeFit.density = [{ x: 0, y: 0.2 }, { x: 2, y: 0.6 }];
+  inputs[1].analysis.research.degreeFit.density = [{ x: 1, y: 0.3 }, { x: 3, y: 0.1 }];
+  const chart = C.buildCharts(inputs).find(c => c.id === "degree-observed-fit-prediction-0");
+  const points = chart.series[1].points;
+  assert.deepEqual(points.map(p => p.x), [0, 1, 2, 3]);
+  [0.2, 0.35, 0.4, 0.1].forEach((expected, i) => close(points[i].y, expected));
+});
+
+test("rejected-only bandwidth does not count as measured zero in repeated comparisons", () => {
+  const inputs = [entry("S", "case", {}), entry("S", "case", {}), entry("S", "case", {})];
+  inputs[0].analysis.metrics.bandwidth = { samples: 1, sentBytes: 60, receivedBytes: 90 };
+  inputs[1].analysis.metrics.bandwidth = { samples: 1, sentBytes: 0, receivedBytes: 0 };
+  inputs[2].analysis.metrics.bandwidth = { samples: 0, rejectedSamples: 1, sentBytes: 0, receivedBytes: 0 };
+  const [group] = C.aggregate(inputs);
+  for (const [key, mean] of [["bandwidth_sent", 30], ["bandwidth_received", 45]]) {
+    const stat = C.metric(group, key);
+    assert.equal(stat.n, 2);
+    assert.equal(stat.mean, mean);
+  }
+});
 test("repeat statistics keep zero reachability, exact decimal cases, and unknown single-run SD", () => {
   const groups = C.aggregate([
     entry("a", "i1-f0.1-p100", { frt: 1, reachability: 0 }),

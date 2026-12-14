@@ -141,6 +141,19 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 				}
 				var failed *runWorkerFailedError
 				if errors.As(err, &failed) {
+					// The Controller already recorded the historical attempt's
+					// outcome. Acknowledge this receipt only after the same strict
+					// reset proof required for an ordinary result collection.
+					if r.URL.Query().Get("cleanupOnly") == "true" {
+						if s.history != nil {
+							if err := s.history.setRunWorkerFailure(parts[0], nil); err != nil {
+								writeJSON(w, http.StatusServiceUnavailable, model.RunDrainError{Error: err.Error(), Code: model.RunWorkerPendingCode, WorkerPending: true})
+								return
+							}
+						}
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
 					writeJSON(w, http.StatusServiceUnavailable, model.RunDrainError{Error: err.Error(), Code: "run_worker_failed"})
 					return
 				}
@@ -449,26 +462,21 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.releaseTelemetryDecoder()
-	var batch model.EventBatch
-	if err := decodeJSON(w, r, &batch); err != nil {
+	batch, err := model.DecodeEventBatch(http.MaxBytesReader(w, r.Body, model.MaxEventBatchBytes))
+	if errors.Is(err, model.ErrTooManyEvents) {
+		writeError(w, http.StatusRequestEntityTooLarge, model.ErrTooManyEvents.Error())
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(batch.Events) > model.MaxEventBatchEvents {
-		writeError(w, http.StatusRequestEntityTooLarge, "event batch cannot exceed 5000 events")
-		return
-	}
-	// Normalization and canonical JSON escaping can enlarge a valid request.
-	// Reject an event that cannot be forwarded before acknowledging any of it.
-	for i := range batch.Events {
-		batch.Events[i].AgentID = s.config.ID
-	}
-	batch.AgentID = s.config.ID
-	if err := batch.ValidateEventSizes(); err != nil {
+	accepted, err := s.admitTelemetry(r.Context(), batch)
+	if err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
-	if !s.enqueueEvents(batch) {
+	if !accepted {
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "telemetry admission is unavailable; retry this batch")
 		return

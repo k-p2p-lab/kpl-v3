@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,12 +21,15 @@ import (
 )
 
 type telemetry struct {
+	// Keep a pointer per slot so an idle Peer does not preallocate 10,000
+	// full events. Each admitted record owns its own value until dequeue.
+	events chan *model.TraceEvent
+
 	node               model.Node
 	agentURL           string
 	token              string
 	client             *http.Client
 	logger             *slog.Logger
-	events             chan model.TraceEvent
 	dropped            atomic.Uint64
 	mu                 sync.Mutex // Source sequence, receipt timestamps, and queue admission.
 	sessionID          string
@@ -53,7 +58,7 @@ func newTelemetry(node model.Node, agentURL, token string, logger *slog.Logger) 
 		token:    token,
 		client:   &http.Client{Timeout: 5 * time.Second},
 		logger:   logger,
-		events:   make(chan model.TraceEvent, 10000),
+		events:   make(chan *model.TraceEvent, 10000),
 	}
 }
 
@@ -228,7 +233,7 @@ func (t *telemetry) enqueueLockedWithClock(event model.TraceEvent, priority bool
 		return false
 	}
 	select {
-	case t.events <- event:
+	case t.events <- &event:
 		return true
 	default:
 		t.dropped.Add(1)
@@ -279,7 +284,7 @@ func (t *telemetry) reportDropsLocked(priority bool) {
 	count := t.dropped.Swap(0)
 	event := t.identifyLocked(model.TraceEvent{Type: "telemetry_drop", Fields: map[string]any{"count": count}})
 	// All producers hold mu, and the consumer can only free capacity.
-	t.events <- event
+	t.events <- &event
 }
 
 func (t *telemetry) startMeasurement(topics []string) bool {
@@ -366,6 +371,8 @@ func (t *telemetry) run(ctx context.Context) error {
 		retry = 250 * time.Millisecond
 	}
 	var drainCtx context.Context
+	var nextAttempt, agentNotBefore time.Time
+	var pending telemetryRequest
 	batch := make([]model.TraceEvent, 0, 250)
 	flush := false
 	for {
@@ -373,6 +380,9 @@ func (t *telemetry) run(ctx context.Context) error {
 			var drainCancel context.CancelFunc
 			drainCtx, drainCancel = context.WithTimeout(context.Background(), timeout)
 			defer drainCancel() // This transition happens once; keep cancellation with its context.
+			// Shutdown can interrupt the ordinary retry delay, but the Agent's
+			// explicit 503 admission deadline still applies to this same batch.
+			nextAttempt = agentNotBefore
 			t.mu.Lock()
 			t.sealed = true
 			t.mu.Unlock()
@@ -385,7 +395,17 @@ func (t *telemetry) run(ctx context.Context) error {
 			}
 		}
 		if len(batch) > 0 && (flush || len(batch) == cap(batch) || drainCtx != nil) {
-			count, err := t.flush(activeCtx, batch)
+			if delay := time.Until(nextAttempt); delay > 0 {
+				wait := time.NewTimer(delay)
+				select {
+				case <-activeCtx.Done():
+				case <-wait.C:
+				}
+				wait.Stop()
+				continue
+			}
+			nextAttempt, agentNotBefore = time.Time{}, time.Time{}
+			count, err := t.flush(activeCtx, batch, &pending)
 			if err != nil {
 				var encodingErr *telemetryEncodingError
 				if errors.As(err, &encodingErr) {
@@ -398,15 +418,20 @@ func (t *telemetry) run(ctx context.Context) error {
 						t.logger.Error("drop unencodable telemetry event", "eventId", batch[0].EventID, "error", err)
 					}
 				} else {
+					// Only the encoded prefix is retried. Release its source
+					// fields while keeping the suffix and the pending count.
+					clear(batch[:pending.count])
 					if t.logger != nil {
-						t.logger.Warn("retry peer telemetry", "events", len(batch), "error", err)
+						t.logger.Warn("retry peer telemetry", "events", pending.count, "error", err)
 					}
-					wait := time.NewTimer(retry)
-					select {
-					case <-activeCtx.Done():
-					case <-wait.C:
+					nextAttempt = time.Now().Add(retry)
+					var busy *telemetryRetryAfterError
+					if errors.As(err, &busy) {
+						agentNotBefore = busy.notBefore
+						if agentNotBefore.After(nextAttempt) {
+							nextAttempt = agentNotBefore
+						}
 					}
-					wait.Stop()
 					flush = true
 					continue // Keep this bounded batch, preserving source order and IDs.
 				}
@@ -424,29 +449,27 @@ func (t *telemetry) run(ctx context.Context) error {
 		t.mu.Lock()
 		t.reportDropsLocked(drainCtx != nil)
 		t.mu.Unlock()
-		if drainCtx != nil {
-			for len(batch) < cap(batch) {
-				select {
-				case event := <-t.events:
-					batch = append(batch, event)
-				default:
-					if len(batch) == 0 {
-						return nil
-					}
-					flush = true
+		if drainCtx == nil {
+			select {
+			case <-ctx.Done():
+				continue
+			case event := <-t.events:
+				batch = append(batch, *event)
+				if !flush {
+					continue
 				}
-				if flush {
-					break
-				}
+			case <-ticker.C:
+				flush = true
 			}
-			continue
 		}
-		select {
-		case <-ctx.Done():
-		case event := <-t.events:
-			batch = append(batch, event)
-		case <-ticker.C:
-			flush = true
+		// A tick can already be due when a slow acknowledgement returns.
+		// Take the available backlog before sending. This is the sole queue
+		// reader, so this bounded snapshot never waits for a future event.
+		for range min(len(t.events), cap(batch)-len(batch)) {
+			batch = append(batch, *<-t.events)
+		}
+		if drainCtx != nil && len(batch) == 0 {
+			return nil
 		}
 	}
 }
@@ -456,17 +479,41 @@ type telemetryEncodingError struct{ err error }
 func (e *telemetryEncodingError) Error() string { return "encode telemetry: " + e.err.Error() }
 func (e *telemetryEncodingError) Unwrap() error { return e.err }
 
-func (t *telemetry) flush(ctx context.Context, events []model.TraceEvent) (int, error) {
+type telemetryRetryAfterError struct {
+	error
+	notBefore time.Time
+}
+
+func telemetryRetryAfter(value string) time.Time {
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		delay := min(seconds, uint64(math.MaxInt64/int64(time.Second)))
+		return time.Now().Add(time.Duration(delay) * time.Second)
+	}
+	at, _ := http.ParseTime(value)
+	return at
+}
+
+// A request belongs to the head of one batch until the Agent acknowledges
+// it. Preserve the exact bytes on ambiguous failures, including during drain.
+type telemetryRequest struct {
+	data  []byte
+	count int
+}
+
+func (t *telemetry) flush(ctx context.Context, events []model.TraceEvent, pending *telemetryRequest) (int, error) {
 	if len(events) == 0 {
 		return 0, nil
 	}
-	data, count, err := model.MarshalEventBatchPrefix(t.node.AgentID, events)
-	if err != nil {
-		return 0, &telemetryEncodingError{err: err}
+	if pending.data == nil {
+		data, count, err := model.MarshalEventBatchPrefix(t.node.AgentID, events)
+		if err != nil {
+			return 0, &telemetryEncodingError{err: err}
+		}
+		*pending = telemetryRequest{data: data, count: count}
 	}
 	flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(flushCtx, http.MethodPost, t.agentURL+"/api/v1/telemetry", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(flushCtx, http.MethodPost, t.agentURL+"/api/v1/telemetry", bytes.NewReader(pending.data))
 	if err != nil {
 		return 0, err
 	}
@@ -479,11 +526,23 @@ func (t *telemetry) flush(ctx context.Context, events []model.TraceEvent) (int, 
 		return 0, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	// Agent.handleTelemetry acknowledges the durable enqueue with 204.
+	// Retain the batch on any other response, including a proxy's 202.
+	if resp.StatusCode != http.StatusNoContent {
+		var notBefore time.Time
+		if header := resp.Header.Get("Retry-After"); resp.StatusCode == http.StatusServiceUnavailable && header != "" {
+			notBefore = telemetryRetryAfter(header)
+		}
 		message, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return 0, fmt.Errorf("agent returned %s: %s", resp.Status, strings.TrimSpace(string(message)))
+		err := fmt.Errorf("agent returned %s: %s", resp.Status, strings.TrimSpace(string(message)))
+		if !notBefore.IsZero() {
+			return 0, &telemetryRetryAfterError{error: err, notBefore: notBefore}
+		}
+		return 0, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+	count := pending.count
+	*pending = telemetryRequest{}
 	return count, nil
 }
 

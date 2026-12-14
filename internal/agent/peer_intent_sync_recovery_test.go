@@ -312,7 +312,7 @@ func TestKnownPeerIntentSyncPendingBlocksResetAndNextAdmission(t *testing.T) {
 	if !errors.As(err, &pending) || proof.CreationIntents != 1 || proof.ActivePeers != 0 || proof.CleanupPending != 0 || proof.TelemetryEvents != 0 {
 		t.Fatalf("a known sync debt did not independently block strict reset: %+v %v", proof, err)
 	}
-	if err := s.runWorkerAdmissionReady("next-run"); !errors.Is(err, errRunResetPending) {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next-run"); !errors.Is(err, errRunResetPending) {
 		t.Fatalf("known sync debt admitted the next Run: %v", err)
 	}
 	counts := make(chan error, 1)
@@ -334,7 +334,7 @@ func TestKnownPeerIntentSyncPendingBlocksResetAndNextAdmission(t *testing.T) {
 	if proof, err := s.proveRunReset(node.RunID); err != nil || proof.CreationIntents != 0 {
 		t.Fatalf("verified directory sync kept a false reset barrier: %+v %v", proof, err)
 	}
-	if err := s.runWorkerAdmissionReady("next-run"); err != nil {
+	if err := s.runWorkerAdmissionReady(t.Context(), "next-run"); err != nil {
 		t.Fatalf("confirmed sync did not reopen next-Run admission: %v", err)
 	}
 }

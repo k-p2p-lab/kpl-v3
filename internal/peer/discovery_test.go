@@ -74,6 +74,20 @@ func TestSelectDiscoveryPeersIsStableAndPrefersSubscribers(t *testing.T) {
 	}
 }
 
+func TestSelectDiscoveryPeersAllocatesForEligibleResults(t *testing.T) {
+	nodes := bootstrapTestNodes(t, 2)
+	nodes[0].NodeID = "requester"
+	nodes[1].NodeID = "other"
+	input := append(nodes, nodes[1], bootstrapNode{})
+	got := selectDiscoveryPeers("requester", "topic", input, 500)
+	if len(got) != 1 || got[0].NodeID != "other" || cap(got) != 1 {
+		t.Fatalf("result size=%d, capacity=%d, want only the one eligible Peer", len(got), cap(got))
+	}
+	if empty := selectDiscoveryPeers("requester", "topic", nil, 500); cap(empty) != 0 {
+		t.Fatalf("allocated %d result slots for an empty registry", cap(empty))
+	}
+}
+
 func TestDiscoveryUsesDistinctLiteralTopicNames(t *testing.T) {
 	got := uniqueDiscoveryTopics([]string{"topic", " topic ", "comma,topic", "topic", ""})
 	if want := []string{" topic ", "comma,topic", "topic"}; !reflect.DeepEqual(got, want) {
@@ -147,6 +161,72 @@ func TestConnectDiscoveryRoundDialsSelectedPeer(t *testing.T) {
 	}
 }
 
+func TestDiscoveryOnlyQueriesTopicsBelowCurrentTarget(t *testing.T) {
+	requests := make(map[string]int)
+	var mu sync.Mutex
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests[r.URL.Query().Get("topic")]++
+		mu.Unlock()
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer registry.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	local, remote := newConfigTestHost(t), newListeningKademliaHost(t)
+	ps, err := pubsub.NewFloodSub(ctx, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := pubsub.NewFloodSub(ctx, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := other.Subscribe("full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+	if err := local.Connect(ctx, corepeer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	waitPeers := func(n int) {
+		t.Helper()
+		for len(ps.ListPeers("full")) != n {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %d peers", n)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	waitPeers(1)
+	config := model.NodeConfig{GossipSub: model.GossipSubConfig{Topics: []string{"empty", "full", "empty"}}}.WithDefaults()
+	one, two := 1, 2
+	config.GossipSub.Params.DHigh = &one
+	s := &Server{host: local, pubsub: ps, config: model.PeerProcessConfig{ControllerURL: registry.URL, NodeConfig: config}}
+	check := func(empty, full int) {
+		t.Helper()
+		s.connectDiscoveryRound(ctx)
+		mu.Lock()
+		defer mu.Unlock()
+		if requests["empty"] != empty || requests["full"] != full {
+			t.Fatalf("got registry requests %v, want empty=%d full=%d", requests, empty, full)
+		}
+	}
+	check(1, 0)
+	config.GossipSub.Params.DHigh = &two
+	s.profileApplied.Store(&profileAppliedState{config: config})
+	check(2, 1)
+	s.profileApplied.Store(nil)
+	check(3, 1)
+	if err := local.Network().ClosePeer(remote.ID()); err != nil {
+		t.Fatal(err)
+	}
+	waitPeers(0)
+	check(4, 2)
+}
+
 func TestStartPubSubRunsDiscoveryImmediately(t *testing.T) {
 	requested := make(chan struct{}, 1)
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +280,64 @@ func TestConnectDiscoveryCandidatesAdvancesAfterFailure(t *testing.T) {
 	}
 	if plans[0].needed != 0 {
 		t.Fatalf("successful fallback did not fill topic deficit: %+v", plans[0])
+	}
+}
+
+func TestConnectDiscoveryCandidatesCountsOverlappingDials(t *testing.T) {
+	nodes := bootstrapTestNodes(t, 4)
+	for i := range nodes {
+		nodes[i].Subscribed = true
+	}
+	for _, sharedOK := range []bool{true, false} {
+		t.Run(fmt.Sprintf("shared-success=%t", sharedOK), func(t *testing.T) {
+			// A's first dial is already pending when B selects a Peer on
+			// both topics. If that shared dial succeeds it fills both slots.
+			plans := []discoveryTopicPlan{
+				{topic: "a", needed: 1, candidates: nodes[:3]},
+				{topic: "b", needed: 1, candidates: []bootstrapNode{nodes[1], nodes[3]}},
+			}
+			attempts := make(chan string, len(nodes))
+			connectDiscoveryCandidates(t.Context(), plans, 2, nil, func(_ context.Context, info corepeer.AddrInfo) error {
+				id := info.ID.String()
+				attempts <- id
+				if id == nodes[0].PeerID || (!sharedOK && id == nodes[1].PeerID) {
+					return errors.New("unreachable")
+				}
+				return nil
+			})
+			want := 2
+			if !sharedOK {
+				want = 4
+			}
+			if len(attempts) != want || plans[0].needed != 0 || plans[1].needed != 0 {
+				t.Fatalf("attempts=%d, want %d, remaining deficits=%d,%d", len(attempts), want, plans[0].needed, plans[1].needed)
+			}
+		})
+	}
+}
+
+func TestConnectDiscoveryCandidatesStopsSelectingOnCancel(t *testing.T) {
+	nodes := bootstrapTestNodes(t, 3)
+	for _, cancelAfter := range []int{0, 1} {
+		t.Run(fmt.Sprintf("after-%d", cancelAfter), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if cancelAfter == 0 {
+				cancel()
+			}
+			plans := []discoveryTopicPlan{{topic: "a", needed: 3, candidates: nodes}}
+			checked := 0
+			connectDiscoveryCandidates(ctx, plans, 3, func(corepeer.ID) bool {
+				checked++
+				cancel()
+				return false
+			}, func(ctx context.Context, _ corepeer.AddrInfo) error {
+				return ctx.Err()
+			})
+			if checked != cancelAfter || plans[0].next != cancelAfter {
+				t.Fatalf("checked=%d, advanced=%d, want %d before cancellation", checked, plans[0].next, cancelAfter)
+			}
+		})
 	}
 }
 

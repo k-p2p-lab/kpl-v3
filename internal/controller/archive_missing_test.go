@@ -170,7 +170,7 @@ func TestArchiveReconnectAllowMissingStillRejectsCorruption(t *testing.T) {
 
 func TestArchiveMissingQuarantineBlocksUnverifiedRemoteReads(t *testing.T) {
 	s, original, _ := reconnectFixture(t)
-	if err := s.quarantineMissingArchiveRun("archived", errors.New("missing before restore")); err != nil {
+	if err := s.quarantineMissingArchiveRun(t.Context(), "archived", errors.New("missing before restore")); err != nil {
 		t.Fatal(err)
 	}
 	// Even when bytes reappear, readers wait for the worker's checksum check.
@@ -211,7 +211,7 @@ func TestArchiveMissingKeepsLateLocalDataUntilVerifiedRecovery(t *testing.T) {
 	if err := os.Remove(object); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.quarantineMissingArchiveRun("archived", errors.New("missing source object")); err != nil {
+	if err := s.quarantineMissingArchiveRun(t.Context(), "archived", errors.New("missing source object")); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.state.appendEvents(model.EventBatch{Events: []model.TraceEvent{storageEvent("archived", "late-local")}}); err != nil {
@@ -287,7 +287,7 @@ func TestArchiveMissingPreservesVerifiedCompletedAnalysis(t *testing.T) {
 	}
 	s := f.server
 	archiveTestRun(t, s, "run")
-	if err := s.quarantineMissingArchiveRun("run", errors.New("source objects missing")); err != nil {
+	if err := s.quarantineMissingArchiveRun(t.Context(), "run", errors.New("source objects missing")); err != nil {
 		t.Fatal(err)
 	}
 	url := f.path + "/result?jobId=job-old"

@@ -112,13 +112,17 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 		return nil, ErrQueueClosed
 	}
 
-	unregisterAfterFunc := context.AfterFunc(ctx, func() {
-		// Wake up all the waiting routines. The only routine that correponds
-		// to this Pop call will return from the function. Note that this can
-		// be expensive, if there are too many waiting routines.
-		q.dataAvailable.Broadcast()
-	})
-	defer unregisterAfterFunc()
+	if q.queue.Len() == 0 && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			// Wait releases queueMu only after registering its waiter. Take
+			// that lock so cancellation cannot be lost between the context
+			// check below and registration, even if no more RPCs arrive.
+			q.queueMu.Lock()
+			q.dataAvailable.Broadcast()
+			q.queueMu.Unlock()
+		})
+		defer stop()
+	}
 
 	for q.queue.Len() == 0 {
 		select {

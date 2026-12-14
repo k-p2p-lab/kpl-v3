@@ -26,7 +26,7 @@ func TestConfiguredMessageIDMatchesPublishAndUncachedDelivery(t *testing.T) {
 	}}.WithDefaults()
 	node := model.Node{ID: "publisher", RunID: "policy-test"}
 	server := &Server{config: model.PeerProcessConfig{Node: node, NodeConfig: config}, host: newConfigTestHost(t),
-		topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: node, events: make(chan model.TraceEvent, 100)}}
+		topics: make(map[string]*pubsub.Topic), telemetry: &telemetry{node: node, events: make(chan *model.TraceEvent, 100)}}
 	defer server.Close()
 	if err := server.startPubSub(ctx); err != nil {
 		t.Fatal(err)

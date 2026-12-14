@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -127,6 +128,7 @@ type runWorkerClient struct {
 	journal           *os.File
 	journalInfo       os.FileInfo
 	offset            int64
+	needsLineEnding   bool
 	eventRevision     string
 	accumulator       *runMetricAccumulator
 	placementMu       sync.Mutex
@@ -389,6 +391,12 @@ func (c *runWorkerClient) syncInventory(ctx context.Context) error {
 		s.setNodeLocked(node)
 		s.nodeReportTimes[node.ID] = snapshot.ReportTimes[node.ID]
 	}
+	// A worker can discover a journal or observation error before the
+	// parent receives it. Polling must not erase that evidence.
+	if s.failedRunWrites[c.runID] && snapshot.Experiment.IntegrityError == "" {
+		snapshot.Experiment.IntegrityError = s.experiments[c.runID].IntegrityError
+		applyRunIntegrityError(&snapshot.Experiment)
+	}
 	s.experiments[c.runID] = snapshot.Experiment
 	s.mu.Unlock()
 	c.inventoryRevision = snapshot.revision
@@ -448,6 +456,14 @@ func (c *runWorkerClient) syncJournal(ctx context.Context) error {
 	if err := c.call(ctx, "journal", nil, &cursor); err != nil {
 		return err
 	}
+	return c.replayJournal(ctx, cursor)
+}
+
+// The caller holds journalMu for both the cursor lookup and the replay.
+func (c *runWorkerClient) replayJournal(ctx context.Context, cursor workerJournalCursor) error {
+	if cursor.Size < c.offset {
+		return errors.New("committed journal moved backwards")
+	}
 	if cursor.Size == c.offset {
 		if c.eventRevision != "" && cursor.EventRevision != "" && cursor.EventRevision != c.eventRevision {
 			return errors.New("committed journal identity changed without an append")
@@ -457,9 +473,6 @@ func (c *runWorkerClient) syncJournal(ctx context.Context) error {
 	}
 	path := filepath.Join(c.server.config.DataDir, currentRunsDirectory, c.runID, "events.jsonl")
 	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) && cursor.Size == 0 {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -467,6 +480,10 @@ func (c *runWorkerClient) syncJournal(ctx context.Context) error {
 	if err != nil {
 		f.Close()
 		return err
+	}
+	if info.Size() < cursor.Size {
+		f.Close()
+		return io.ErrUnexpectedEOF
 	}
 	if c.journal == nil || !os.SameFile(info, c.journalInfo) {
 		if c.journal != nil && c.offset != 0 {
@@ -477,18 +494,37 @@ func (c *runWorkerClient) syncJournal(ctx context.Context) error {
 			_ = c.journal.Close()
 		}
 		c.journal, c.journalInfo, c.offset = f, info, 0
+		c.needsLineEnding = false
 	} else {
 		f.Close()
-	}
-	if cursor.Size < c.offset {
-		return errors.New("committed journal moved backwards")
 	}
 	reader := io.NewSectionReader(c.journal, c.offset, cursor.Size-c.offset)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64<<10), 16<<20)
+	// ScanLines strips line endings. Track the original byte count so a
+	// canceled poll resumes after the last observation, even for events
+	// without an ID that the accumulator cannot deduplicate.
+	var recordBytes int
+	var terminated bool
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		n, line, err := bufio.ScanLines(data, atEOF)
+		recordBytes = n
+		terminated = n > 0 && data[n-1] == '\n'
+		return n, line, err
+	})
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if c.needsLineEnding {
+			// Only the separator of the previous, already counted row is
+			// consumed here. A subsequent blank line is still invalid.
+			if !terminated || len(scanner.Bytes()) != 0 {
+				return errors.New("missing line ending after committed journal row")
+			}
+			c.offset += int64(recordBytes)
+			c.needsLineEnding = false
+			continue
 		}
 		var event model.TraceEvent
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
@@ -498,11 +534,15 @@ func (c *runWorkerClient) syncJournal(ctx context.Context) error {
 			return errors.New("foreign Run in worker journal")
 		}
 		c.accumulator.observe(event)
+		c.offset += int64(recordBytes)
+		c.needsLineEnding = !terminated
 	}
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	c.offset = cursor.Size
+	if c.offset != cursor.Size {
+		return io.ErrUnexpectedEOF
+	}
 	c.eventRevision = cursor.EventRevision
 	return nil
 }
@@ -531,51 +571,56 @@ func (c *runWorkerClient) publishSummary(ctx context.Context) error {
 }
 
 func (c *runWorkerClient) observeLoop(ctx context.Context, cancelRun context.CancelFunc) {
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	lastSummary := time.Time{}
-	lastObservation := time.Time{}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		if err := c.syncInventory(ctx); err != nil {
-			if ctx.Err() == nil {
-				c.server.state.recordRunWriteError(c.runID, err)
-				cancelRun()
+	// Replaying a large journal can take longer than the Agent lease. Keep
+	// inventory polling independent so a busy reader cannot make healthy
+	// publishers and subscribers disappear from the worker's view.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	var failed sync.Once
+	poll := func(step func(context.Context) error) {
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
 			}
-			return
+			if err := step(ctx); err != nil {
+				failed.Do(func() {
+					if ctx.Err() == nil {
+						stop()
+						c.server.state.recordRunWriteError(c.runID, err)
+						cancelRun()
+					}
+				})
+				return
+			}
 		}
+	}
+	var inventory sync.WaitGroup
+	inventory.Go(func() { poll(c.syncInventory) })
+	var lastSummary, lastObservation time.Time
+	poll(func(ctx context.Context) error {
 		if err := c.syncJournal(ctx); err != nil {
-			if ctx.Err() == nil {
-				c.server.state.recordRunWriteError(c.runID, err)
-				cancelRun()
-			}
-			return
+			return err
 		}
 		if time.Since(lastObservation) >= 5*time.Second {
 			if err := c.server.state.recordAnalysisObservation(c.runID, time.Now().UTC(), ctx); err != nil {
-				if ctx.Err() == nil {
-					c.server.state.recordRunWriteError(c.runID, err)
-					cancelRun()
-				}
-				return
+				return err
 			}
 			lastObservation = time.Now()
 		}
 		if time.Since(lastSummary) >= time.Second {
 			if err := c.publishSummary(ctx); err != nil {
-				if ctx.Err() == nil {
-					c.server.state.recordRunWriteError(c.runID, err)
-					cancelRun()
-				}
-				return
+				return err
 			}
 			lastSummary = time.Now()
 		}
-	}
+		return nil
+	})
+	// The final inventory and summary run only after both pollers stop.
+	inventory.Wait()
 }
 
 func (s *Server) runScenarioWorker(parent context.Context, experiment model.Experiment, spec scenario.Scenario) {
@@ -1096,9 +1141,23 @@ func (b *runWorkerBroker) dispatch(ctx context.Context, method string, raw json.
 		if err := json.Unmarshal(raw, &events); err != nil {
 			return nil, err
 		}
-		for _, event := range events {
+		var exact []struct{ Fields map[string]any }
+		for i, event := range events {
 			if event.RunID != b.runID {
 				return nil, errors.New("foreign worker event")
+			}
+			// Graph seeds are int64 values in untyped Fields. Recover their
+			// exact JSON after the normal journal replay decoder validated the
+			// batch. Other event types keep their existing numeric types.
+			if event.Type == "topology_generated" {
+				if exact == nil {
+					decoder := json.NewDecoder(bytes.NewReader(raw))
+					decoder.UseNumber()
+					if err := decoder.Decode(&exact); err != nil {
+						return nil, err
+					}
+				}
+				events[i].Fields = exact[i].Fields
 			}
 		}
 		return nil, s.state.appendRunEventsContext(ctx, b.runID, events)
@@ -1292,12 +1351,8 @@ func mergeWorkerExperiment(current *model.Experiment, incoming model.Experiment)
 	current.StopRequested = original.StopRequested || incoming.StopRequested
 	if original.IntegrityError != "" {
 		current.IntegrityError = original.IntegrityError
-		current.DataState = "incomplete"
-		if current.State == "completed" {
-			current.State = "failed"
-			current.Error = original.IntegrityError
-		}
 	}
+	applyRunIntegrityError(current)
 }
 
 // Preserve the exact caller-owned random stream, including Intn rejection

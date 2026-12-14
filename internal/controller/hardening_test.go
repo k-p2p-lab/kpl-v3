@@ -15,6 +15,19 @@ import (
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
+func TestEventBatchRejectsTooManyEventsBeforePersistence(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+	body := `{"events":[{"runId":"over-count"},` + strings.Repeat(`{},`, model.MaxEventBatchEvents-1) + `{}]}`
+	w := httptest.NewRecorder()
+	s.handleEventBatch(w, httptest.NewRequest(http.MethodPost, "/api/v1/events/batch", strings.NewReader(body)))
+	if w.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w.Body.String(), model.ErrTooManyEvents.Error()) {
+		t.Fatalf("wrong count rejection: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(s.config.DataDir, currentRunsDirectory, "over-count", "events.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("accepted a partial batch: %v", err)
+	}
+}
+
 func TestEventBatchRejectsTrailingJSONBeforePersistence(t *testing.T) {
 	server := New(ServerConfig{DataDir: t.TempDir()}, nil)
 	handler := server.apiTestHandler(context.Background())
@@ -49,6 +62,28 @@ func TestAnalysisScoreMeanRemainsFiniteForFiniteInputs(t *testing.T) {
 		if mean == nil || *mean != want {
 			t.Errorf("mean=%v want %v", mean, want)
 		}
+	}
+}
+
+func TestEventBatchIncludesDefaultAgentInSizeCheck(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+	batch := model.EventBatch{AgentID: "a&b", Events: []model.TraceEvent{{
+		RunID: "defaults", Timestamp: time.Unix(1, 0).UTC(), Fields: map[string]any{"padding": ""},
+	}}}
+	// Fit the envelope exactly before the Controller copies its Agent ID
+	// into the event. Leave room on the wire for a preceding small event.
+	base, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := model.MaxEventBatchBytes - len(base)
+	padding := strings.Repeat("<", space/6) + strings.Repeat("x", space%6)
+	body := strings.Replace(string(base), `"padding":""`, `"padding":"`+padding+`"`, 1)
+	body = strings.Replace(body, `"events":[`, `"events":[{"runId":"defaults","eventId":"first"},`, 1)
+	w := httptest.NewRecorder()
+	s.handleEventBatch(w, httptest.NewRequest(http.MethodPost, "/api/v1/events/batch", strings.NewReader(body)))
+	if w.Code != http.StatusRequestEntityTooLarge || len(s.state.recentEvents()) != 0 {
+		t.Fatalf("accepted event exceeding limit after Agent ID fallback: status %d, events %d", w.Code, len(s.state.recentEvents()))
 	}
 }
 

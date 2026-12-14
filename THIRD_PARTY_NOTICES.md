@@ -28,6 +28,7 @@ The original license files are included:
 The [score.go](third_party/go-libp2p-pubsub/score.go) patch provides:
 
 - Added `TimedPeerScoreInspectFn`, which supplies the observation timestamp with the score snapshots, including empty snapshots.
+- Added `WaitForTimedScoreInspections` to let a shutting-down Peer finish all timed callbacks, including the final sample, within its existing shutdown budget.
 - Added `InMesh`, `MeshMessageDeliveriesActive`, and `MeshFailurePenalty` to topic score snapshots so K-P2PLab can measure P1, P3, and P3b accurately.
 
 The observation fields and timestamp are captured under the existing score lock; inspection callbacks remain asynchronous. Scoring arithmetic and decay are unchanged.
@@ -38,9 +39,15 @@ Scenario v5 adds a KPL-authored adaptive Trough policy. Each router can select a
 
 The copy also bounds periodic direct-peer reconnect work, cancels initial timers and connection queue waits on shutdown, and releases resources when default GossipSub construction fails. Address-book cleanup also survives failed/closed event subscriptions without polling a closed stream. These changes and their [lifecycle tests](third_party/go-libp2p-pubsub/kpl_lifecycle_test.go) affect `gossipsub.go` and `pubsub.go`. The `validation.go` handoff also observes cancellation so completed asynchronous validators can release their throttle slots after the router stops.
 
+The local [validation pipeline](third_party/go-libp2p-pubsub/validation.go) also exposes `WaitForMessageTraces` for shutdown. It tracks in-flight validation callbacks alongside the router event loop. [Shutdown tests](third_party/go-libp2p-pubsub/kpl_validation_shutdown_test.go) cover duplicate and rejection traces, cancellation and repeated waits.
+
+The [lifecycle regression tests](third_party/go-libp2p-pubsub/kpl_lifecycle_audit_test.go) cover stream recovery over existing connections, direct-peer scheduling, concurrent blacklist operations, relay and subscription cancellation, publication readiness, and queue shutdown. The local copy validates timer and buffer bounds before changing router state. RandomSub degree and readiness can be configured per router, and leaving a topic emits the corresponding leave event. See the [patch notes](third_party/go-libp2p-pubsub/KPL-CHANGES.md) for the affected files.
+
 The optional mesh freeze patch adds `WithMeshFreeze()` and `PubSub.FreezeMesh(ctx)` to pin GossipSub mesh membership after a runtime command. It suppresses automatic and incoming GRAFT/PRUNE membership changes while retaining transport cleanup and ordinary message processing. The capability is disabled by default; its implementation and regression tests are recorded in the patch notes below.
 
 The related [explicit mesh plan extension](third_party/go-libp2p-pubsub/mesh_plan.go) adds `ValidateMeshPlan` and `SetMeshAndFreeze` under the same opt-in capability. It validates a supplied neighbor set, installs one topic's membership and freezes all local topic meshes in one event-loop operation, preserving existing score/connection accounting without synthetic wire controls. Graph generation itself lives in KPL's `internal/topology` package. This extension changes no protobuf schema, protocol ID or dependency version.
+
+The [GossipSub control tests](third_party/go-libp2p-pubsub/kpl_control_limits_test.go) cover independent control limits, expiry of IDONTWANT records, zero peer counts and per-router heartbeat intervals in `gossipsub.go`.
 
 The [runtime parameter extension](third_party/go-libp2p-pubsub/runtime_params.go) adds acknowledged, validated updates of degree, gossip factor and HopWave forwarding parameters on the router event loop. It preserves mesh freezing and construction-time timers, queues, caches and scoring. The separate file changes no defaults, dependencies, protobufs or protocol IDs.
 

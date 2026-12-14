@@ -3,12 +3,89 @@ package pubsub
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+type kplBlockedValidationTrace struct {
+	entered chan struct{}
+	release chan struct{}
+	count   atomic.Int32
+}
+
+func (tr *kplBlockedValidationTrace) Trace(e *pb.TraceEvent) {
+	switch e.GetType() {
+	case pb.TraceEvent_DUPLICATE_MESSAGE, pb.TraceEvent_REJECT_MESSAGE:
+		if tr.count.Add(1) == 1 {
+			close(tr.entered)
+			<-tr.release
+		}
+	}
+}
+
+func TestKPLLifecycleWaitsForValidationTraces(t *testing.T) {
+	for _, mode := range []string{"duplicate", "inline-reject", "async-reject"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tr := &kplBlockedValidationTrace{entered: make(chan struct{}), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(tr.release) })
+			defer release()
+			p, err := NewFloodSub(ctx, newHopwaveHosts(t, 1)[0], WithEventTracer(tr), WithValidateWorkers(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := &Message{Message: &pb.Message{Data: []byte("payload"), From: []byte("remote"), Seqno: []byte{1}}, ReceivedFrom: "source"}
+			req := &validateReq{src: msg.ReceivedFrom, msg: msg}
+			if mode == "duplicate" {
+				p.markSeen(p.idGen.ID(msg))
+			} else {
+				req.vals = []*validatorImpl{{
+					validate:       func(context.Context, peer.ID, *Message) ValidationResult { return ValidationReject },
+					validateInline: mode == "inline-reject", validateThrottle: make(chan struct{}, 1),
+				}}
+			}
+			p.val.validateQ <- req
+			select {
+			case <-tr.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("validation did not enter its trace callback")
+			}
+			if mode != "async-reject" {
+				// The only worker is still busy. Cancellation must not start
+				// another queued validation when that callback returns.
+				p.val.validateQ <- req
+			}
+			if err := p.WaitForMessageTraces(context.Background()); err == nil {
+				t.Fatal("drain accepted a live PubSub context")
+			}
+			cancel()
+			drain, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			err = p.WaitForMessageTraces(drain)
+			stop()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("shutdown finished during a blocked %s trace: %v", mode, err)
+			}
+			release()
+			complete, finish := context.WithTimeout(context.Background(), 2*time.Second)
+			defer finish()
+			if err := p.WaitForMessageTraces(complete); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.WaitForMessageTraces(drain); err != nil {
+				t.Fatalf("completed drain changed state: %v", err)
+			}
+			if got := tr.count.Load(); got != 1 {
+				t.Fatalf("traced %d messages after cancellation with one active callback", got)
+			}
+		})
+	}
+}
 
 func TestKPLInboundDrainWaitsForRoutingCallbacks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

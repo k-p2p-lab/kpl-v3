@@ -1,11 +1,48 @@
 package distribution
 
 import (
+	"math"
 	"math/rand"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestZeroSigmaPreservesExactMeanAndSeedSequence(t *testing.T) {
+	const mean = time.Duration(1<<53 + 1)
+	d := Distribution{Model: "normal", Mean: mean.String(), Sigma: "0s"}
+	if err := d.Validate(false); err != nil {
+		t.Fatal(err)
+	}
+	rng, reference := rand.New(rand.NewSource(42)), rand.New(rand.NewSource(42))
+	reference.NormFloat64()
+	if got := d.Sample(rng); got != mean {
+		t.Errorf("zero-sigma sample = %v, want %v", got, mean)
+	}
+	if rng.Int63() != reference.Int63() {
+		t.Fatal("zero-sigma sample changed the subsequent seeded sequence")
+	}
+}
+
+func TestPoissonWholeSecondsNearDurationLimit(t *testing.T) {
+	for _, mean := range []time.Duration{2000000 * time.Hour, math.MaxInt64} {
+		d := Distribution{Model: "poisson", Mean: mean.String()}
+		if err := d.Validate(false); err != nil {
+			t.Fatal(err)
+		}
+		rng, reference := rand.New(rand.NewSource(7)), rand.New(rand.NewSource(7))
+		for i := 0; i < 32; i++ {
+			seconds := SamplePoisson(reference, mean.Seconds())
+			want := time.Duration(math.MaxInt64)
+			if seconds <= int64(math.MaxInt64)/int64(time.Second) {
+				want = time.Duration(seconds) * time.Second
+			}
+			if got := d.Sample(rng); got != want {
+				t.Fatalf("mean %v, draw %d seconds: got %v, want %v", mean, seconds, got, want)
+			}
+		}
+	}
+}
 
 func TestOptionalDistributionRequiresModelWhenConfigured(t *testing.T) {
 	if err := (Distribution{}).Validate(true); err != nil {

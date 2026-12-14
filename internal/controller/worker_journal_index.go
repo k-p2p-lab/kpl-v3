@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
@@ -20,6 +21,14 @@ import (
 const journalIndexFile = ".journal-identities.db"
 const journalPendingFile = ".journal-pending.json"
 const journalPendingLimit = 32 << 20
+const journalSeparatorKey = "needs-line-ending"
+
+// The ready byte identifies the key encoding of the active bucket. A legacy
+// bucket can finish its own interrupted append before queued reconstruction.
+const (
+	journalLegacyKeys byte = 1
+	journalTypedKeys  byte = 2
+)
 
 var errJournalIndexRequired = errors.New("Run telemetry identity index needs queued reconstruction; retry this batch")
 
@@ -104,9 +113,18 @@ func openJournalIndexMode(directory string, readOnly bool) (*os.Root, *bolt.DB, 
 	return root, db, nil
 }
 
+func journalKeyFormat(meta *bolt.Bucket) byte {
+	if meta != nil {
+		if ready := meta.Get([]byte("ready")); len(ready) == 1 {
+			return ready[0]
+		}
+	}
+	return 0
+}
+
 func journalActiveBucket(tx *bolt.Tx) *bolt.Bucket {
 	meta := tx.Bucket([]byte("meta"))
-	if meta == nil || !bytes.Equal(meta.Get([]byte("ready")), []byte{1}) {
+	if format := journalKeyFormat(meta); format != journalLegacyKeys && format != journalTypedKeys {
 		return nil
 	}
 	return tx.Bucket(meta.Get([]byte("active")))
@@ -116,6 +134,24 @@ func journalIndexReady(db *bolt.DB) bool {
 	ready := false
 	_ = db.View(func(tx *bolt.Tx) error { ready = journalActiveBucket(tx) != nil; return nil })
 	return ready
+}
+
+// Native indexes only cover logs written by the newline-terminating encoder.
+// Rebuilt indexes may include an imported final row without an LF. Older
+// rebuilds did not record the boundary, so probe them once before appending.
+func journalBoundary(meta *bolt.Bucket) (needsLF, known bool) {
+	if value := meta.Get([]byte(journalSeparatorKey)); len(value) == 1 && value[0] <= 1 {
+		return value[0] == 1, true
+	}
+	return false, !bytes.HasPrefix(meta.Get([]byte("active")), []byte("rebuild-"))
+}
+
+func setJournalBoundary(meta *bolt.Bucket, needsLF bool) error {
+	var value byte
+	if needsLF {
+		value = 1
+	}
+	return meta.Put([]byte(journalSeparatorKey), []byte{value})
 }
 
 func journalHasSources(root *os.Root, id string) (bool, error) {
@@ -170,20 +206,44 @@ func initializeEmptyJournalIndex(root *os.Root, db *bolt.DB, id string) error {
 		if err := meta.Put([]byte("active"), []byte("events")); err != nil {
 			return err
 		}
-		return meta.Put([]byte("ready"), []byte{1})
+		return meta.Put([]byte("ready"), []byte{journalTypedKeys})
 	})
 }
 
 func journalEventKey(event model.TraceEvent) []byte {
-	identity := eventIdentity(event)
-	if identity == "" {
+	// Keep the original digest as a prefix so reconstruction can prove that
+	// it accounted for every previously committed key. Ordinary Peer keys
+	// stay 32 bytes. Only identifiers that could impersonate another node
+	// or a session coordinate need a second, unambiguous digest.
+	key := legacyJournalEventKey(event)
+	session := event.SessionID != "" && event.Sequence > 0
+	if key != nil && (strings.ContainsRune(event.NodeID, '\x00') ||
+		(!session && strings.HasPrefix(event.EventID, "session:"))) {
+		exact := sha256.Sum256([]byte(eventIdentity(event)))
+		key = append(key, exact[:]...)
+	}
+	return key
+}
+
+func validJournalKeySize(key []byte) bool {
+	return len(key) == sha256.Size || len(key) == 2*sha256.Size
+}
+
+// Pre-upgrade write-ahead records carry this digest alone.
+func legacyJournalEventKey(event model.TraceEvent) []byte {
+	var identity string
+	if event.SessionID != "" && event.Sequence > 0 {
+		identity = fmt.Sprintf("%s\x00session:%s:%d", event.NodeID, event.SessionID, event.Sequence)
+	} else if event.EventID != "" {
+		identity = event.NodeID + "\x00" + event.EventID
+	} else {
 		return nil
 	}
 	key := sha256.Sum256([]byte(identity))
 	return key[:]
 }
 
-func recoverJournalAppend(root *os.Root, db *bolt.DB) ([]model.TraceEvent, error) {
+func recoverJournalAppend(root *os.Root, db *bolt.DB, id string) ([]model.TraceEvent, error) {
 	encoded, err := readResumeFile(root, journalPendingFile, journalPendingLimit)
 	fileIntent := err == nil
 	if errors.Is(err, os.ErrNotExist) {
@@ -213,19 +273,110 @@ func recoverJournalAppend(root *os.Root, db *bolt.DB) ([]model.TraceEvent, error
 	if (fileIntent || pending.SHA256 != "") && pending.SHA256 != journalDataChecksum(pending.Data) {
 		return nil, errors.New("pending telemetry append checksum differs from its durable intent")
 	}
-	var events []model.TraceEvent
-	decoder := json.NewDecoder(bytes.NewReader(pending.Data))
-	for {
-		var event model.TraceEvent
-		if err := decoder.Decode(&event); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return nil, err
+	keyFor := journalEventKey
+	if err := db.View(func(tx *bolt.Tx) error {
+		if journalKeyFormat(tx.Bucket([]byte("meta"))) == journalLegacyKeys {
+			keyFor = legacyJournalEventKey
 		}
-		events = append(events, event)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	events, err := decodeJournalIntent(id, pending, keyFor)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkJournalIntentBoundary(root, db, pending); err != nil {
+		return nil, err
 	}
 	if err := commitJournalAppend(root, db, pending, fileIntent); err != nil {
 		return nil, err
+	}
+	return events, nil
+}
+
+func checkJournalIntentBoundary(root *os.Root, db *bolt.DB, pending pendingJournalAppend) error {
+	var needsLF, committed bool
+	if err := db.View(func(tx *bolt.Tx) error {
+		bucket := journalActiveBucket(tx)
+		if bucket == nil {
+			return errors.New("pending append has no committed telemetry index")
+		}
+		meta := tx.Bucket([]byte("meta"))
+		needsLF, _ = journalBoundary(meta)
+		if pending.Offset == 0 && pending.Data[0] == '\n' && !needsLF {
+			// A separator after a sealed segment may already be committed
+			// when the Controller lost power just before unlinking the WAL.
+			committed = bytes.Equal(meta.Get([]byte(journalSeparatorKey)), []byte{0})
+			for _, key := range pending.Keys {
+				committed = committed && bucket.Get(key) != nil
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if pending.Offset > 0 || committed {
+		file, err := openResultFile(root, "events.jsonl")
+		if err != nil {
+			return fmt.Errorf("pending telemetry source is missing or unsafe: %w", err)
+		}
+		defer file.close()
+		if committed && file.size == int64(len(pending.Data)) {
+			// commitJournalAppend verifies every previously written byte.
+			return nil
+		}
+		needsLF, err = needsLogSeparator(file.file, pending.Offset)
+		if err != nil {
+			return err
+		}
+	}
+	if (pending.Data[0] == '\n') != needsLF {
+		return errors.New("pending telemetry separator disagrees with prior row")
+	}
+	return nil
+}
+
+// The data checksum covers neither the identity list nor the destination
+// Run. Validate both before touching the raw file. Each encoded row must
+// also be independently readable by the line-oriented analysis workers.
+func decodeJournalIntent(id string, pending pendingJournalAppend, keyFor func(model.TraceEvent) []byte) ([]model.TraceEvent, error) {
+	data := bytes.TrimPrefix(pending.Data, []byte{'\n'})
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		return nil, errors.New("incomplete pending telemetry rows")
+	}
+	var events []model.TraceEvent
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	// Recovered events are also published to the recent-events API. Keep the
+	// same integer precision as the original HTTP admission.
+	decoder.UseNumber()
+	keys := pending.Keys
+	for start := 0; start < len(data); {
+		end := start + bytes.IndexByte(data[start:], '\n')
+		var event model.TraceEvent
+		if err := decoder.Decode(&event); err != nil {
+			return nil, err
+		}
+		if n := int(decoder.InputOffset()); n > end || len(bytes.Trim(data[n:end], " \t\r")) != 0 {
+			return nil, errors.New("invalid pending telemetry row boundary")
+		}
+		if event.RunID != id {
+			return nil, errors.New("foreign Run in pending telemetry")
+		}
+		if err := event.ValidateFieldNumbers(); err != nil {
+			return nil, err
+		}
+		if key := keyFor(event); key != nil {
+			if len(keys) == 0 || !bytes.Equal(keys[0], key) {
+				return nil, errors.New("pending telemetry identity does not match its event")
+			}
+			keys = keys[1:]
+		}
+		events = append(events, event)
+		start = end + 1
+	}
+	if len(keys) != 0 {
+		return nil, errors.New("unmatched pending telemetry identities")
 	}
 	return events, nil
 }
@@ -272,14 +423,20 @@ func commitJournalAppend(root *os.Root, db *bolt.DB, pending pendingJournalAppen
 			return errors.New("pending append has no committed telemetry index")
 		}
 		for _, key := range pending.Keys {
-			if len(key) != sha256.Size {
+			if !validJournalKeySize(key) {
 				return errors.New("invalid pending telemetry identity")
 			}
 			if err := bucket.Put(key, []byte{1}); err != nil {
 				return err
 			}
 		}
-		return tx.Bucket([]byte("meta")).Delete([]byte("pending"))
+		meta := tx.Bucket([]byte("meta"))
+		if bytes.HasPrefix(pending.Data, []byte{'\n'}) {
+			if err := setJournalBoundary(meta, false); err != nil {
+				return err
+			}
+		}
+		return meta.Delete([]byte("pending"))
 	}); err != nil {
 		return err
 	}
@@ -304,15 +461,21 @@ func (s *state) appendIndexedJournalLocked(id string, events []model.TraceEvent)
 	if err := initializeEmptyJournalIndex(root, db, id); err != nil {
 		return nil, err
 	}
-	recovered, err := recoverJournalAppend(root, db)
+	recovered, err := recoverJournalAppend(root, db, id)
 	if err != nil {
 		return nil, err
 	}
 	accepted := make([]model.TraceEvent, 0, len(events))
 	keys := make([][]byte, 0, len(events))
 	seen := make(map[string]bool, len(events))
+	var separate, known bool
 	err = db.View(func(tx *bolt.Tx) error {
+		meta := tx.Bucket([]byte("meta"))
+		if journalKeyFormat(meta) != journalTypedKeys {
+			return errJournalIndexRequired
+		}
 		bucket := journalActiveBucket(tx)
+		separate, known = journalBoundary(meta)
 		for _, event := range events {
 			key := journalEventKey(event)
 			if len(key) != 0 {
@@ -329,14 +492,22 @@ func (s *state) appendIndexedJournalLocked(id string, events []model.TraceEvent)
 	if err != nil || len(accepted) == 0 {
 		return recovered, err
 	}
+	if !known {
+		return recovered, errJournalIndexRequired
+	}
 	var buffer bytes.Buffer
+	if separate {
+		// The LF belongs to this durable intent. Recovery never has to
+		// infer whether it reached the active file before a crash.
+		buffer.WriteByte('\n')
+	}
 	for _, event := range accepted {
 		if err := json.NewEncoder(&buffer).Encode(event); err != nil {
 			return recovered, err
 		}
 	}
 	offset := int64(0)
-	if info, err := root.Stat("events.jsonl"); err == nil {
+	if info, err := root.Lstat("events.jsonl"); err == nil {
 		if !info.Mode().IsRegular() {
 			return recovered, errors.New("telemetry source is not a regular file")
 		}
@@ -358,7 +529,6 @@ func (s *state) appendIndexedJournalLocked(id string, events []model.TraceEvent)
 	if err := commitJournalAppend(root, db, pending, true); err != nil {
 		return recovered, err
 	}
-	s.markRunArchiveDirty(id)
 	return append(recovered, accepted...), nil
 }
 
@@ -393,10 +563,9 @@ func (s *state) recoverPendingJournalLocked(id string) error {
 	}
 	defer root.Close()
 	defer db.Close()
-	events, err := recoverJournalAppend(root, db)
+	events, err := recoverJournalAppend(root, db, id)
 	if len(events) != 0 {
 		s.publishJournalEvents(id, events)
-		s.markRunArchiveDirty(id)
 	}
 	return err
 }

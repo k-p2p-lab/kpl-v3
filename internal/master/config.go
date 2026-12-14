@@ -233,6 +233,11 @@ func validateConfig(c Config) error {
 			}
 		}
 	}
+	stack := c["KPL_STACK_NAME"]
+	switch c["KPL_PEER_NETWORK"] {
+	case stack + "_control", stack + "_monitoring":
+		return fmt.Errorf("KPL_PEER_NETWORK must differ from the stack-managed network %s", c["KPL_PEER_NETWORK"])
+	}
 	return ValidatePortConflicts(c)
 }
 

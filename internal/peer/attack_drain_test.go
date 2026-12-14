@@ -34,7 +34,7 @@ func TestFinalAttackStatsDistinguishPolicyDrainTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	s := newRunTestServer(t, model.PeerProcessConfig{Node: model.Node{ID: "node", RunID: "run", Role: "worker"}, NodeConfig: model.NodeConfig{Forwarding: &model.ForwardingConfig{ProbabilityAttack: model.ProbabilityAttack{Enabled: attackBool(true)}}}})
-	s.telemetry.events = make(chan model.TraceEvent, 8)
+	s.telemetry.events = make(chan *model.TraceEvent, 8)
 	s.attacks = newAttackRuntime(s)
 	s.attacks.flush(false)
 	periodic := <-s.telemetry.events
@@ -120,7 +120,7 @@ func finalAttackSnapshot(t *testing.T, telemetry *telemetry) model.TraceEvent {
 	for len(telemetry.events) > 0 {
 		event := <-telemetry.events
 		if event.Type == "attack_stats" && event.Fields["final"] == true {
-			return event
+			return *event
 		}
 	}
 	t.Fatal("final attack snapshot did not reach the reserved telemetry slot")

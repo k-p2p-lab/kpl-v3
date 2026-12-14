@@ -66,6 +66,53 @@ func TestResearchGraphGoldenPathAndDisconnected(t *testing.T) {
 		t.Fatal("invalid edge accepted")
 	}
 }
+func TestResearchFirstReceiptClockBasis(t *testing.T) {
+	const corrected = "controller-offset-v1"
+	for _, tc := range []struct {
+		name, publishBasis, receiptBasis, receiverAgent string
+		recorded, wantSample                            bool
+	}{
+		{"corrected-to-local", corrected, "", "a", false, false},
+		{"local-to-corrected", "", corrected, "a", false, false},
+		{"unrecognized-basis", "other", "other", "a", false, false},
+		{"corrected-across-agents", corrected, corrected, "b", false, true},
+		{"legacy-same-agent", "", "", "a", false, true},
+		{"legacy-cross-agent", "", "", "b", false, false},
+		{"recorded-envelope", corrected, "", "a", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := time.Unix(100, 0).UTC()
+			a := newRunMetricAccumulator()
+			a.research = newResearchAccumulator()
+			fields := map[string]any{"clockBasis": tc.receiptBasis, "payloadEncoding": "raw"}
+			if tc.recorded {
+				fields["payloadEncoding"], fields["latencyAvailable"] = "envelope", true
+			}
+			a.observe(model.TraceEvent{Type: "deliver", NodeID: "r", AgentID: tc.receiverAgent,
+				Topic: "t", MessageID: "m", Timestamp: at.Add(2100 * time.Millisecond), LatencyMS: 100, Fields: fields})
+			a.observe(model.TraceEvent{Type: "publish", NodeID: "p", AgentID: "a",
+				Topic: "t", MessageID: "m", Timestamp: at, Fields: map[string]any{"clockBasis": tc.publishBasis, "targetNodeIds": []string{"r"}}})
+			result, err := a.research.finish(t.Context(), a, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := result.Messages[0]
+			researchClose(t, msg.Metrics["reachability"].Average, 1)
+			if !tc.wantSample {
+				if msg.Nodes[0].Seconds != nil || msg.Metrics["frt"].Count != 0 {
+					t.Fatalf("incomparable timestamps contributed FRT: %v", msg.Metrics["frt"])
+				}
+				return
+			}
+			want := 2.1
+			if tc.recorded {
+				want = .1
+			}
+			researchClose(t, msg.Metrics["frt"].Average, want)
+		})
+	}
+}
+
 func TestResearchMembershipUnionOrderingOriginsAndRawFRT(t *testing.T) {
 	epoch := time.Unix(100, 0).UTC()
 	event := func(kind, node, remote string, second int) model.TraceEvent {

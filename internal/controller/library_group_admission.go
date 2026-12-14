@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 )
 
 var errScenarioResultGroup = errors.New("cannot assign scenario results to their library group")
@@ -81,11 +83,17 @@ func (s *Server) clearLibraryGroupAdmission() error {
 // Startup calls this after batch recovery. The same pending intent is recovered
 // before the next library admission, so a failed cleanup cannot be overwritten.
 func (s *Server) recoverLibraryGroupAdmissions(ctx context.Context) error {
-	s.cancelMu.Lock()
+	if err := contextlock.Lock(ctx, &s.cancelMu); err != nil {
+		return err
+	}
 	defer s.cancelMu.Unlock()
-	s.state.persistMu.Lock()
+	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+		return err
+	}
 	defer s.state.persistMu.Unlock()
-	s.libraryGroupsMu.Lock()
+	if err := contextlock.Lock(ctx, &s.libraryGroupsMu); err != nil {
+		return err
+	}
 	defer s.libraryGroupsMu.Unlock()
 	return s.recoverLibraryGroupAdmissionLocked(ctx)
 }
@@ -134,12 +142,14 @@ func (s *Server) admitScenarioResultGroup(ctx context.Context, scenarioID, batch
 	if scenarioID == "" {
 		return admit()
 	}
-	s.libraryGroupsMu.Lock()
+	if err := contextlock.Lock(ctx, &s.libraryGroupsMu); err != nil {
+		return err
+	}
 	defer s.libraryGroupsMu.Unlock()
 	if err := s.recoverLibraryGroupAdmissionLocked(ctx); err != nil {
 		return errors.Join(errScenarioResultGroup, err)
 	}
-	if _, err := s.getSavedScenario(scenarioID); err != nil {
+	if _, err := s.getSavedScenarioContext(ctx, scenarioID); err != nil {
 		return errors.Join(errScenarioResultGroup, err)
 	}
 	snapshot, err := s.readLibraryGroups()

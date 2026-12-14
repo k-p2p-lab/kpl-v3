@@ -21,7 +21,7 @@ func TestGossipTracerAggregatesEveryControlTypeInMixedRPC(t *testing.T) {
 	}
 	topicA, topicB := "topic-a", "topic-b"
 	timestamp := time.Now().Add(-time.Second).UnixNano()
-	telemetry := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan model.TraceEvent, 10)}
+	telemetry := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan *model.TraceEvent, 10)}
 	tracer := &gossipTracer{telemetry: telemetry, peerID: "local"}
 	tracer.Trace(&pubsubpb.TraceEvent{
 		Type: pubsubpb.TraceEvent_SEND_RPC.Enum(), Timestamp: &timestamp,
@@ -41,7 +41,7 @@ func TestGossipTracerAggregatesEveryControlTypeInMixedRPC(t *testing.T) {
 	for range 5 {
 		select {
 		case event := <-telemetry.events:
-			events[event.Type] = event
+			events[event.Type] = *event
 		default:
 			t.Fatalf("only %d mixed control events were emitted", len(events))
 		}
@@ -91,7 +91,7 @@ func TestGossipTracerSeparatesReceivedAndDroppedControlRPCs(t *testing.T) {
 		{"drop", "drop_ihave", pubsubpb.TraceEvent{Type: pubsubpb.TraceEvent_DROP_RPC.Enum(), DropRPC: &pubsubpb.TraceEvent_DropRPC{SendTo: []byte(remote), Meta: meta}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			telemetry := &telemetry{node: model.Node{RunID: "run"}, events: make(chan model.TraceEvent, 1)}
+			telemetry := &telemetry{node: model.Node{RunID: "run"}, events: make(chan *model.TraceEvent, 1)}
 			(&gossipTracer{telemetry: telemetry}).Trace(&test.event)
 			event := <-telemetry.events
 			if event.Type != test.want || event.Topic != "" || event.Fields["rpcCount"] != 1 || event.Fields["direction"] != test.want[:len(test.want)-len("_ihave")] || !reflect.DeepEqual(event.Fields["topics"], []string{topic}) {
@@ -99,7 +99,7 @@ func TestGossipTracerSeparatesReceivedAndDroppedControlRPCs(t *testing.T) {
 			}
 		})
 	}
-	telemetry := &telemetry{events: make(chan model.TraceEvent, 1)}
+	telemetry := &telemetry{events: make(chan *model.TraceEvent, 1)}
 	(&gossipTracer{telemetry: telemetry}).Trace(&pubsubpb.TraceEvent{Type: pubsubpb.TraceEvent_SEND_RPC.Enum(), SendRPC: &pubsubpb.TraceEvent_SendRPC{}})
 	if len(telemetry.events) != 0 {
 		t.Fatal("an RPC without control metadata produced telemetry")
@@ -124,7 +124,7 @@ func TestGossipTracerPreservesPeerAndTopicLifecycle(t *testing.T) {
 		{pubsubpb.TraceEvent{Type: pubsubpb.TraceEvent_LEAVE.Enum(), Leave: &pubsubpb.TraceEvent_Leave{Topic: &topic}}, "leave", "", topic},
 	} {
 		t.Run(test.wantType, func(t *testing.T) {
-			telemetry := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan model.TraceEvent, 1)}
+			telemetry := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan *model.TraceEvent, 1)}
 			tracer := &gossipTracer{telemetry: telemetry, peerID: "local"}
 			test.event.Timestamp = &timestamp
 			tracer.Trace(&test.event)
@@ -241,7 +241,7 @@ func TestDetailedRPCMetadataLinksControlIDsDataAndSubscriptions(t *testing.T) {
 	}
 	topic, other, subscribe := "topic", "other", true
 	stamp := time.Now().UnixNano()
-	telemetry := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan model.TraceEvent, 10)}
+	telemetry := &telemetry{node: model.Node{ID: "node", RunID: "run"}, events: make(chan *model.TraceEvent, 10)}
 	meta := &pubsubpb.TraceEvent_RPCMeta{Messages: []*pubsubpb.TraceEvent_MessageMeta{{MessageID: []byte{0, 255, 42}, Topic: &topic}}, Subscription: []*pubsubpb.TraceEvent_SubMeta{{Topic: &other, Subscribe: &subscribe}}, Control: &pubsubpb.TraceEvent_ControlMeta{Ihave: []*pubsubpb.TraceEvent_ControlIHaveMeta{{Topic: &topic, MessageIDs: [][]byte{{0, 255, 42}, []byte("second")}}}, Iwant: []*pubsubpb.TraceEvent_ControlIWantMeta{{MessageIDs: [][]byte{{0, 255, 42}}}}}}
 	(&gossipTracer{telemetry: telemetry, peerID: "local"}).Trace(&pubsubpb.TraceEvent{Type: pubsubpb.TraceEvent_SEND_RPC.Enum(), Timestamp: &stamp, SendRPC: &pubsubpb.TraceEvent_SendRPC{SendTo: []byte(remote), Meta: meta}})
 	if len(telemetry.events) != 3 {
@@ -252,7 +252,7 @@ func TestDetailedRPCMetadataLinksControlIDsDataAndSubscriptions(t *testing.T) {
 	eventIDs := map[string]bool{}
 	for len(telemetry.events) > 0 {
 		event := <-telemetry.events
-		records[event.Type] = event
+		records[event.Type] = *event
 		id, _ := event.Fields["rpcObservationId"].(string)
 		if id == "" {
 			t.Fatal("missing RPC observation ID")
@@ -292,7 +292,7 @@ func TestDetailedRPCMetadataBoundsIDsWithoutChangingCounters(t *testing.T) {
 	for i := range ids {
 		ids[i] = []byte{1, 2, 3}
 	}
-	telemetry := &telemetry{events: make(chan model.TraceEvent, 2)}
+	telemetry := &telemetry{events: make(chan *model.TraceEvent, 2)}
 	(&gossipTracer{telemetry: telemetry}).traceControlRPC(model.TraceEvent{}, "send", nil, &pubsubpb.TraceEvent_RPCMeta{Control: &pubsubpb.TraceEvent_ControlMeta{Ihave: []*pubsubpb.TraceEvent_ControlIHaveMeta{{Topic: &topic, MessageIDs: ids}}}})
 	event := <-telemetry.events
 	if event.Fields["messageIdCount"] != len(ids) || event.Fields["messageIdsComplete"] != false || event.Fields["omittedMessageIds"] != 3 {
@@ -310,7 +310,7 @@ func TestDetailedRPCMetadataBoundsIDsWithoutChangingCounters(t *testing.T) {
 func TestRejectedMessagesKeepReasonAndTimestampProvenance(t *testing.T) {
 	topic, reason := "topic", "validation failed"
 	for _, stamped := range []bool{false, true} {
-		tm := &telemetry{node: model.Node{ID: "node"}, events: make(chan model.TraceEvent, 8)}
+		tm := &telemetry{node: model.Node{ID: "node"}, events: make(chan *model.TraceEvent, 8)}
 		tm.acceptClockEstimate(controllerClockEstimate{offset: time.Second, uncertainty: time.Millisecond}, time.Now())
 		event := &pubsubpb.TraceEvent{Type: pubsubpb.TraceEvent_REJECT_MESSAGE.Enum(), RejectMessage: &pubsubpb.TraceEvent_RejectMessage{Topic: &topic, Reason: &reason, MessageID: []byte{0, 255}}}
 		if stamped {

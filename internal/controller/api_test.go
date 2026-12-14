@@ -362,7 +362,7 @@ func TestAgentTerminationUsesControllerReceiptAsComparableUpperBound(t *testing.
 		{Type: "measurement_terminated", Timestamp: source},
 		{Type: "measurement_stop", Timestamp: source},
 	}}
-	normalizeControllerEventTimes(&batch, received)
+	batch.ApplyControllerReceipt(received)
 	if !batch.Events[0].Timestamp.Equal(received) || batch.Events[0].Fields["sourceTimestamp"] != source.Format(time.RFC3339Nano) ||
 		batch.Events[0].Fields["timestampBasis"] != "controller-receipt-upper-bound-v1" {
 		t.Fatalf("termination timestamp was not normalized with provenance: %+v", batch.Events[0])

@@ -452,6 +452,9 @@ func WithDirectConnectTicks(t uint64) Option {
 		if !ok {
 			return fmt.Errorf("pubsub router is not gossipsub")
 		}
+		if t == 0 {
+			return fmt.Errorf("direct connect ticks must be positive")
+		}
 		gs.params.DirectConnectTicks = t
 		return nil
 	}
@@ -465,7 +468,24 @@ func WithGossipSubParams(cfg GossipSubParams) Option {
 		if !ok {
 			return fmt.Errorf("pubsub router is not gossipsub")
 		}
-		// Overwrite current config and associated variables in the router.
+		// Check ticker, divisor and allocation bounds before replacing any
+		// live option state. These also apply when called outside KPL.
+		switch {
+		case cfg.HeartbeatInterval <= 0:
+			return fmt.Errorf("heartbeat interval must be positive")
+		case cfg.DirectConnectTicks == 0 || cfg.OpportunisticGraftTicks == 0:
+			return fmt.Errorf("direct connect and opportunistic graft ticks must be positive")
+		case cfg.MaxPendingConnections < 0:
+			return fmt.Errorf("maximum pending connections cannot be negative")
+		case cfg.D < 0 || cfg.D > cfg.Dhi || cfg.Dscore < 0 || cfg.Dscore > cfg.Dhi || cfg.Dlazy < 0:
+			return fmt.Errorf("mesh and gossip counts must be non-negative and D and Dscore must fit Dhi")
+		case cfg.PrunePeers < 0 || cfg.OpportunisticGraftPeers < 0:
+			return fmt.Errorf("prune and graft peer counts cannot be negative")
+		case cfg.MaxIHaveLength < 0 || cfg.MaxIDontWantLength < 0 || cfg.IDontWantMessageTTL < 0:
+			return fmt.Errorf("gossip ID limits and IDONTWANT retention cannot be negative")
+		case cfg.HistoryLength <= 0 || cfg.HistoryGossip < 0 || cfg.HistoryGossip > cfg.HistoryLength:
+			return fmt.Errorf("gossip history must fit a nonempty message cache")
+		}
 		if gs.hopwavePublish {
 			if err := validateHopwaveParams(cfg); err != nil {
 				return err
@@ -563,8 +583,27 @@ type GossipSubRouter struct {
 }
 
 type connectInfo struct {
-	p   peer.ID
-	spr *record.Envelope
+	p           peer.ID
+	spr         *record.Envelope
+	directAfter time.Time
+}
+
+// When both endpoints dial on the same tick, TCP can connect the two
+// outbound TLS clients to each other. Share a single head start across the
+// entire batch, so this delay never accumulates per peer or stalls heartbeat.
+const directConnectHeadStart = 20 * time.Millisecond
+
+func (ci connectInfo) waitForDirectPeer(ctx context.Context, local peer.ID) error {
+	if !ci.directAfter.IsZero() && local > ci.p {
+		if delay := time.Until(ci.directAfter); delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 func (gs *GossipSubRouter) Protocols() []protocol.ID {
@@ -612,14 +651,36 @@ func (gs *GossipSubRouter) initialDirectConnect() {
 		return
 	case <-timer.C:
 	}
+	peers := make([]peer.ID, 0, len(gs.direct))
 	for p := range gs.direct {
+		peers = append(peers, p)
+	}
+	gs.prioritizeDirectDials(peers)
+	directAfter := time.Now().Add(directConnectHeadStart)
+	for _, p := range peers {
 		if gs.p.ctx.Err() != nil {
 			return
 		}
 		select {
 		case <-gs.p.ctx.Done():
 			return
-		case gs.connect <- connectInfo{p: p}:
+		case gs.connect <- connectInfo{p: p, directAfter: directAfter}:
+		}
+	}
+}
+
+// Keep the first connector slots available for peers we should dial now.
+// The order within either group is immaterial.
+func (gs *GossipSubRouter) prioritizeDirectDials(peers []peer.ID) {
+	if len(peers) < 2 {
+		return
+	}
+	local := gs.p.host.ID()
+	next := 0
+	for i, p := range peers {
+		if local < p {
+			peers[next], peers[i] = peers[i], peers[next]
+			next++
 		}
 	}
 }
@@ -801,6 +862,9 @@ func (gs *GossipSubRouter) AcceptFrom(p peer.ID) AcceptStatus {
 // peers. They need to be sent right before the validation because they
 // should be seen by the peers as soon as possible.
 func (gs *GossipSubRouter) PreValidation(msgs []*Message) {
+	if gs.params.MaxIDontWantLength == 0 {
+		return
+	}
 	tmids := make(map[string][]string)
 	for _, msg := range msgs {
 		if len(msg.GetData()) < gs.params.IDontWantMessageThreshold {
@@ -818,6 +882,9 @@ func (gs *GossipSubRouter) PreValidation(msgs []*Message) {
 		}
 		// shuffle the messages got from the RPC envelope
 		shuffleStrings(mids)
+		if len(mids) > gs.params.MaxIDontWantLength {
+			mids = mids[:gs.params.MaxIDontWantLength]
+		}
 		// send IDONTWANT to all the mesh peers
 		for p := range gs.mesh[topic] {
 			if gs.meshFrozen && !gs.meshPeerActive(topic, p) {
@@ -854,6 +921,10 @@ func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 }
 
 func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.ControlIWant {
+	// Other controls in an RPC must not consume this peer's IHAVE budget.
+	if len(ctl.GetIhave()) == 0 {
+		return nil
+	}
 	// we ignore IHAVE gossip from any peer whose score is below the gossip threshold
 	score := gs.score.Score(p)
 	if score < gs.gossipThreshold {
@@ -1139,8 +1210,8 @@ func (gs *GossipSubRouter) handlePrune(p peer.ID, ctl *pb.ControlMessage) {
 }
 
 func (gs *GossipSubRouter) handleIDontWant(p peer.ID, ctl *pb.ControlMessage) {
-	if gs.unwanted[p] == nil {
-		gs.unwanted[p] = make(map[checksum]int)
+	if len(ctl.GetIdontwant()) == 0 || gs.params.IDontWantMessageTTL == 0 || gs.params.MaxIDontWantLength == 0 {
+		return
 	}
 
 	// IDONTWANT flood protection
@@ -1162,6 +1233,9 @@ mainIDWLoop:
 			}
 
 			totalUnwantedIds++
+			if gs.unwanted[p] == nil {
+				gs.unwanted[p] = make(map[checksum]int)
+			}
 			gs.unwanted[p][computeChecksum(mid)] = gs.params.IDontWantMessageTTL
 		}
 	}
@@ -1223,7 +1297,7 @@ func (gs *GossipSubRouter) pxConnect(peers []*pb.PeerInfo) {
 			spr = envelope
 		}
 
-		toconnect = append(toconnect, connectInfo{p, spr})
+		toconnect = append(toconnect, connectInfo{p: p, spr: spr})
 	}
 
 	if len(toconnect) == 0 {
@@ -1243,6 +1317,10 @@ func (gs *GossipSubRouter) connector() {
 	for {
 		select {
 		case ci := <-gs.connect:
+			if ci.waitForDirectPeer(gs.p.ctx, gs.p.host.ID()) != nil {
+				return
+			}
+			// The other endpoint may have connected during the wait.
 			if gs.p.host.Network().Connectedness(ci.p) == network.Connected {
 				continue
 			}
@@ -1918,7 +1996,7 @@ func (gs *GossipSubRouter) heartbeat() {
 		}
 
 		// should we try to improve the mesh with opportunistic grafting?
-		if gs.heartbeatTicks%gs.params.OpportunisticGraftTicks == 0 && len(peers) > 1 {
+		if gs.params.OpportunisticGraftPeers > 0 && gs.heartbeatTicks%gs.params.OpportunisticGraftTicks == 0 && len(peers) > 1 {
 			// Opportunistic grafting works as follows: we check the median score of peers in the
 			// mesh; if this score is below the opportunisticGraftThreshold, we select a few peers at
 			// random with score over the median.
@@ -2031,13 +2109,16 @@ func (gs *GossipSubRouter) clearIDontWantCounters() {
 		gs.peerdontwant = make(map[peer.ID]int)
 	}
 
-	// decrement TTLs of all the IDONTWANTs and delete it from the cache when it reaches zero
-	for _, mids := range gs.unwanted {
+	// Expire both IDs and empty peer entries, including peers that left.
+	for p, mids := range gs.unwanted {
 		for mid := range mids {
 			mids[mid]--
-			if mids[mid] == 0 {
+			if mids[mid] <= 0 {
 				delete(mids, mid)
 			}
+		}
+		if len(mids) == 0 {
+			delete(gs.unwanted, p)
 		}
 	}
 }
@@ -2055,12 +2136,13 @@ func (gs *GossipSubRouter) clearBackoff() {
 		return
 	}
 
-	now := time.Now()
+	// Allow two local heartbeats of slack. Subtract separately to avoid
+	// overflowing time.Duration for very long intervals.
+	interval := gs.params.HeartbeatInterval
+	cutoff := time.Now().Add(-interval).Add(-interval)
 	for topic, backoff := range gs.backoff {
 		for p, expire := range backoff {
-			// add some slack time to the expiration
-			// https://github.com/libp2p/specs/pull/289
-			if expire.Add(2 * GossipSubHeartbeatInterval).Before(now) {
+			if expire.Before(cutoff) {
 				delete(backoff, p)
 			}
 		}
@@ -2071,9 +2153,8 @@ func (gs *GossipSubRouter) clearBackoff() {
 }
 
 func (gs *GossipSubRouter) directConnect() {
-	// we donly do this every some ticks to allow pending connections to complete and account
-	// for restarts/downtime
-	if gs.heartbeatTicks%gs.params.DirectConnectTicks != 0 {
+	// Allow time for pending connections to finish between checks.
+	if len(gs.direct) == 0 || gs.heartbeatTicks%gs.params.DirectConnectTicks != 0 {
 		return
 	}
 
@@ -2085,12 +2166,18 @@ func (gs *GossipSubRouter) directConnect() {
 		}
 	}
 
+	// Preserve the random map order when only part of the batch can fit.
+	// Always biasing that subset by ID could starve the remaining peers.
+	if len(toconnect) <= cap(gs.connect)-len(gs.connect) {
+		gs.prioritizeDirectDials(toconnect)
+	}
+	directAfter := time.Now().Add(directConnectHeadStart)
 	for _, p := range toconnect {
 		if gs.p.ctx.Err() != nil {
 			return
 		}
 		select {
-		case gs.connect <- connectInfo{p: p}:
+		case gs.connect <- connectInfo{p: p, directAfter: directAfter}:
 		default:
 			// Retry on a later heartbeat instead of accumulating blocked
 			// goroutines while the bounded connector queue is full.
@@ -2139,6 +2226,9 @@ func (gs *GossipSubRouter) sendGraftPrune(tograft, toprune map[peer.ID][]string,
 // emitGossip emits IHAVE gossip advertising items in the message cache window
 // of this topic.
 func (gs *GossipSubRouter) emitGossip(topic string, exclude map[peer.ID]struct{}) {
+	if gs.params.MaxIHaveLength == 0 {
+		return
+	}
 	mids := gs.mcache.GetGossipIDs(topic)
 	if len(mids) == 0 {
 		return
@@ -2299,7 +2389,7 @@ func (gs *GossipSubRouter) makePrune(p peer.ID, topic string, doPX bool, isUnsub
 	}
 
 	var px []*pb.PeerInfo
-	if doPX {
+	if doPX && gs.params.PrunePeers > 0 {
 		// select peers for Peer eXchange
 		peers := gs.getPeers(topic, gs.params.PrunePeers, func(xp peer.ID) bool {
 			return p != xp && gs.score.Score(xp) >= 0

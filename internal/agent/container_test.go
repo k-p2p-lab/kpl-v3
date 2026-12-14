@@ -107,6 +107,9 @@ func TestContainerLifecycleStopsAndReportsCleanupFailures(t *testing.T) {
 			if (err != nil) != failCleanup {
 				t.Fatalf("cleanup error = %v, want error %v", err, failCleanup)
 			}
+			if failCleanup && (strings.Count(err.Error(), fakeContainerID) != 1 || !strings.Contains(err.Error(), "daemon unavailable during rm")) {
+				t.Fatalf("cleanup must report one container identity and the daemon cause: %v", err)
+			}
 			wantState := model.NodeStopped
 			if failCleanup {
 				wantState = model.NodeFailed
@@ -122,6 +125,80 @@ func TestContainerLifecycleStopsAndReportsCleanupFailures(t *testing.T) {
 			}
 			if _, err := server.createNode(context.Background(), model.CreateNodeRequest{ID: "late", RunID: "run", Group: "workers", Generation: 2}); err == nil {
 				t.Fatal("late container create bypassed generation fence")
+			}
+		})
+	}
+}
+
+func TestContainerCleanupRetryKeepsOnlyOriginalStartFailure(t *testing.T) {
+	settings := map[string]string{"FAIL": "cp,rm"}
+	server, _ := newContainerTestServer(t, settings)
+	request := model.CreateNodeRequest{ID: "peer", RunID: "run", Group: "workers", Generation: 2}
+	node, err := server.createNode(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err = server.waitRunContainers(ctx, "run", 2)
+	if err == nil || !strings.Contains(err.Error(), "daemon unavailable during rm") {
+		t.Fatalf("expected pending removal: %v", err)
+	}
+	status := func() model.Node {
+		server.mu.RLock()
+		defer server.mu.RUnlock()
+		return server.processes[node.ID].node
+	}
+	before := status()
+	if before.State != model.NodeFailed || strings.Count(before.Error, "daemon unavailable during cp") != 1 ||
+		strings.Count(before.Error, "daemon unavailable during rm") != 1 {
+		t.Errorf("expected one start and one removal failure: %q", before.Error)
+	}
+	delete(settings, "FAIL")
+	server.stopRunGeneration("run", 2)
+	if err := server.waitRunContainers(ctx, "run", 2); err != nil {
+		t.Fatal(err)
+	}
+	after := status()
+	if after.State != model.NodeFailed || !strings.Contains(after.Error, "daemon unavailable during cp") ||
+		strings.Contains(after.Error, "daemon unavailable during rm") || after.Metadata["cleanupComplete"] != "true" {
+		t.Fatalf("successful cleanup should clear only the removal error: state=%s error=%q metadata=%v", after.State, after.Error, after.Metadata)
+	}
+}
+
+func TestRunStopDuringRemovalPreservesConfirmedPeerExit(t *testing.T) {
+	for _, code := range []string{"0", "7"} {
+		t.Run(code, func(t *testing.T) {
+			settings := map[string]string{"EXIT": code, "FAIL": "rm"}
+			server, _ := newContainerTestServer(t, settings)
+			command := server.docker.commandContext
+			server.docker.commandContext = func(ctx context.Context, binary string, args ...string) *exec.Cmd {
+				if args[0] == "rm" {
+					// Docker has already reported the outcome, but the Run
+					// stop reaches the Agent before removal completes.
+					server.stopRunGeneration("run", 2)
+				}
+				return command(ctx, binary, args...)
+			}
+			_, err := server.createNode(t.Context(), model.CreateNodeRequest{ID: "peer", RunID: "run", Group: "workers", Generation: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := server.waitStopped(5 * time.Second); err == nil {
+				t.Fatal("injected removal failure was lost")
+			}
+			delete(settings, "FAIL")
+			server.stopRunGeneration("run", 2)
+			if err := server.waitStopped(5 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			got := server.snapshot().Nodes[0]
+			if got.Metadata["cleanupComplete"] != "true" || got.Metadata["stopRequestedAt"] == "" {
+				t.Fatalf("missing removal or stop evidence: %+v", got)
+			}
+			if code == "0" && (got.State != model.NodeStopped || got.Error != "") ||
+				code == "7" && (got.State != model.NodeFailed || !strings.Contains(got.Error, "exited with code 7")) {
+				t.Fatalf("reported exit %s after stop and cleanup retry: state=%s error=%q", code, got.State, got.Error)
 			}
 		})
 	}

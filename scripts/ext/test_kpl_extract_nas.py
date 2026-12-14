@@ -39,7 +39,10 @@ p.add_argument("--out", type=Path, required=True)
 p.add_argument("--workers", type=int, required=True)
 p.add_argument("--label", required=True)
 p.add_argument("--list-sources", action="store_true")
+p.add_argument("--check-existing", action="store_true")
 args, extra = p.parse_known_args()
+if args.check_existing:
+    raise SystemExit(0 if (args.out / "manifest.json").is_file() else 1)
 root = Path(os.environ["KPL_BATCH_TEST_CONTROL"])
 rid = args.source.name
 plan = json.loads((root / "plan.json").read_text()).get(rid, {})
@@ -755,6 +758,54 @@ class BatchExtractorCLITests(unittest.TestCase):
                     self.assertEqual(manifests[0][key], manifests[1][key])
         self.assertEqual({str(path.relative_to(self.nas)): path.read_bytes()
                           for path in self.nas.rglob("*") if path.is_file()}, original)
+
+    def test_real_resume_rechecks_requested_archive_hashes(self):
+        rid, = self.cases(1)
+        folder = self.nas / rid
+        event = {"runId": rid, "type": "peer_note", "eventId": "one"}
+        data = (json.dumps(event) + "\n").encode()
+        log = folder / "sealed-log"
+        log.write_bytes(data)
+        manifest = {"version": 1, "runId": rid, "files": {}, "logs": {"events.jsonl": [{
+            "object": log.name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+        }]}}
+        (folder / ".kpl-archive.json").write_text(json.dumps(manifest))
+        opts = ("--jobs", "1", "--workers", "1")
+        self.assert_success(self.run_batch(*opts, extractor=EXTRACTOR))
+        dst = self.destination(rid)
+        completed = (dst / "manifest.json").read_bytes()
+
+        upgraded_verification = self.run_batch(*opts, "--verify-archive-sha256", extractor=EXTRACTOR)
+        self.assert_success(upgraded_verification)
+        self.assertIn("already_done=1", upgraded_verification.stdout)
+        log.write_bytes(data.replace(b"one", b"two"))
+        corrupted = self.run_batch(*opts, "--verify-archive-sha256", extractor=EXTRACTOR)
+        self.assertNotEqual(corrupted.returncode, 0)
+        batch_log = self.output / ".logs" / (rid + ".log")
+        self.assertIn("SHA-256 mismatch", batch_log.read_text())
+        self.assertEqual((dst / "manifest.json").read_bytes(), completed)
+
+    def test_real_resume_rejects_late_tail_missing_csv_and_different_settings(self):
+        rid, = self.cases(1)
+        folder = self.nas / rid
+        log = folder / "events.jsonl"
+        log.write_text(json.dumps({"runId": rid, "type": "peer_note"}) + "\n")
+        opts = ("--jobs", "1", "--workers", "1")
+        self.assert_success(self.run_batch(*opts, extractor=EXTRACTOR))
+        dst = self.destination(rid)
+        unchanged = (dst / "manifest.json").read_bytes()
+        settings = self.run_batch(*opts, "--no-rpc", extractor=EXTRACTOR)
+        self.assertNotEqual(settings.returncode, 0)
+        self.assertEqual((dst / "manifest.json").read_bytes(), unchanged)
+        seal = folder / "events-segment-20261212T120002.000000000-c.jsonl"
+        seal.write_text(json.dumps({"runId": rid, "type": "peer_note"}) + "\n")
+        self.assertNotEqual(self.run_batch(*opts, extractor=EXTRACTOR).returncode, 0)
+        seal.unlink()
+        last_csv = dst / "receiver_paths.csv.gz"
+        last_csv.unlink()
+        self.assertNotEqual(self.run_batch(*opts, extractor=EXTRACTOR).returncode, 0)
+        self.assertFalse(last_csv.exists())
+        self.assertEqual((dst / "manifest.json").read_bytes(), unchanged)
 
 
 if __name__ == "__main__":

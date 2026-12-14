@@ -37,8 +37,12 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, NamedTuple
 
-VERSION = "1.1.0-nas"
+VERSION = "1.1.1-nas"
 CLOCK_BASIS = "controller-offset-v1"
+RESULT_FILES = ("control_summary.csv", "duplicate_candidates.csv.gz", "hop_quality.csv",
+                "hop_timing.csv", "message_summary.csv", "path_status_summary.csv",
+                "placement_timing.csv", "receiver_paths.csv.gz", "sender_fanout.csv",
+                "session_quality.csv")
 NS_PER_MS = 1_000_000
 TIMESTAMP_RE = re.compile(
     r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$"
@@ -140,6 +144,15 @@ def locate_inputs(args: argparse.Namespace) -> tuple[list[Source], list[Source],
     observations: list[Source] = []
     metadata: dict = {}
 
+    def local_logs(folder, logical, sealed=()):
+        stem = logical.removesuffix(".jsonl")
+        segments = [Source(p) for p in sorted(folder.glob(stem + "-segment-*.jsonl"))
+                    if p.name not in sealed and p.is_file()]
+        tails = [p for p in (folder / logical, folder / (logical + ".gz")) if p.is_file()]
+        if len(tails) > 1:
+            raise ValueError(f"{logical} and its .gz version are both present. Specify one file.")
+        return segments + [Source(p) for p in tails]
+
     def read_small(source: Source) -> dict:
         with source.open() as stream:
             body = stream.read(32 * 1024 * 1024 + 1)
@@ -216,13 +229,7 @@ def locate_inputs(args: argparse.Namespace) -> tuple[list[Source], list[Source],
                 local = base if base.name == path.name else base / path.name
                 if local.is_dir():
                     for logical, dest in (("events.jsonl", events), ("observations.jsonl", observations)):
-                        stem = logical.removesuffix(".jsonl")
-                        for f in sorted(local.glob(stem + "-segment-*.jsonl")):
-                            if f.name not in sealed[logical] and f.is_file():
-                                dest.append(Source(f))
-                        tail = local / logical
-                        if tail.is_file():
-                            dest.append(Source(tail))
+                        dest.extend(local_logs(local, logical, sealed[logical]))
                 else:
                     raise ValueError(f"Controller current-run path does not exist: {local}")
             # The archived experiment.json can have a physical, versioned object
@@ -236,51 +243,60 @@ def locate_inputs(args: argparse.Namespace) -> tuple[list[Source], list[Source],
                         metadata = read_small(Source(ref))
             elif (path / "experiment.json").is_file():
                 metadata = read_small(Source(path / "experiment.json"))
+            if metadata.get("id") and metadata["id"] != manifest["runId"]:
+                raise ValueError(f"Run ID mismatch between experiment.json and {manifest_path}")
             metadata["_nas_archive_direct"] = {
                 "manifest_run_id": manifest["runId"],
+                "manifest_sha256": hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest(),
                 "archived_segments": {"events": len(manifest["logs"].get("events.jsonl", [])),
                                       "observations": len(manifest["logs"].get("observations.jsonl", []))},
                 "local_current_root_supplied": bool(args.local_current_root),
                 "sha256_verified": bool(args.verify_archive_sha256),
             }
         else:
-            for stem, dest in (("events.jsonl", events), ("observations.jsonl", observations)):
-                options = [path / stem, path / (stem + ".gz")]
-                existing = [p for p in options if p.is_file()]
-                if len(existing) > 1:
-                    raise ValueError(f"{stem} and its .gz version are both present. Specify one file.")
-                if existing:
-                    dest.append(Source(existing[0]))
+            events.extend(local_logs(path, "events.jsonl"))
+            observations.extend(local_logs(path, "observations.jsonl"))
             if (path / "experiment.json").is_file():
                 metadata = read_small(Source(path / "experiment.json"))
     elif path.suffix.lower() == ".zip":
         with zipfile.ZipFile(path) as archive:
-            names = archive.namelist()
-        ev_names = [n for n in names if PurePosixPath(n).name in ("events.jsonl", "events.jsonl.gz")]
-        if len(ev_names) != 1:
-            raise ValueError(
-                f"This ZIP contains {len(ev_names)} events.jsonl[.gz] files. "
-                "Use a single Run results ZIP instead of an analysis/CSV ZIP."
-            )
-        name = ev_names[0]
-        prefix = str(PurePosixPath(name).parent)
-        prefix = "" if prefix == "." else prefix + "/"
-        events.append(Source(path, name))
-        for stem in ("observations.jsonl", "observations.jsonl.gz"):
-            if prefix + stem in names:
-                observations.append(Source(path, prefix + stem))
-        if len(observations) > 1:
-            raise ValueError("The ZIP contains both observations.jsonl and observations.jsonl.gz.")
-        if prefix + "experiment.json" in names:
-            metadata = read_small(Source(path, prefix + "experiment.json"))
+            members = [(PurePosixPath(m.filename), m.filename) for m in archive.infolist() if not m.is_dir()]
+
+        def is_log(name, stem):
+            return (name in (stem + ".jsonl", stem + ".jsonl.gz")
+                    or (name.startswith(stem + "-segment-") and name.endswith(".jsonl")))
+
+        folders = {member.parent for member, _ in members if is_log(member.name, "events")}
+        if len(folders) != 1:
+            raise ValueError("Use a single Run results ZIP containing event logs for exactly one Run.")
+        folder = folders.pop()
+        files = {}
+        for member, original in members:
+            if member.parent != folder:
+                continue
+            name = member.name
+            if name == "experiment.json" or is_log(name, "events") or is_log(name, "observations"):
+                if name in files:
+                    raise ValueError(f"Duplicate file in Run ZIP: {name}")
+                files[name] = Source(path, original)
+        for stem, target in (("events", events), ("observations", observations)):
+            tails = [files[n] for n in (stem + ".jsonl", stem + ".jsonl.gz") if n in files]
+            if len(tails) > 1:
+                raise ValueError(f"The ZIP contains both {stem}.jsonl and {stem}.jsonl.gz.")
+            target.extend(files[n] for n in sorted(files) if n.startswith(stem + "-segment-"))
+            target.extend(tails)
+        if "experiment.json" in files:
+            metadata = read_small(files["experiment.json"])
     else:
         events.append(Source(path))
 
+    discovered_events = set(events)
     for value in args.events_extra:
         p = Path(value).expanduser().resolve()
         if not p.is_file():
             raise ValueError(f"Additional event file does not exist: {p}")
-        events.append(Source(p))
+        if Source(p) not in discovered_events:
+            events.append(Source(p))
     if args.observations is not None:
         observations = []
         for value in args.observations:
@@ -293,6 +309,42 @@ def locate_inputs(args: argparse.Namespace) -> tuple[list[Source], list[Source],
     if len(set(s.name for s in events)) != len(events):
         raise ValueError("The same event file was specified more than once.")
     return events, observations, metadata
+
+
+def input_signature(events, observations, metadata):
+    """Identify the ordered inputs without rereading multi-gigabyte logs."""
+    inputs = []
+    for kind, sources in (("events", events), ("observations", observations)):
+        for source in sources:
+            stat = source.path.stat()
+            inputs.append((kind, source.name, stat.st_size, stat.st_mtime_ns))
+    experiment = dict(metadata)
+    if "_nas_archive_direct" in experiment:
+        archive = dict(experiment["_nas_archive_direct"])
+        archive.pop("sha256_verified", None)
+        experiment["_nas_archive_direct"] = archive
+    return hashlib.sha256(json.dumps([inputs, experiment], sort_keys=True).encode()).hexdigest()
+
+
+def check_existing(out, args, declared_run, signature):
+    info = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    expected_run = args.run_id or declared_run
+    if (not isinstance(info, dict) or info.get("tool") != "kpl_path_extract"
+            or info.get("version") != VERSION or not info.get("run_id")
+            or (expected_run and info.get("run_id") != expected_run)
+            or info.get("input_signature") != signature):
+        raise ValueError(f"Existing output has different inputs, Run ID or extractor version: {out}")
+    saved_args = info.get("args")
+    settings = ("label", "degree", "payload_bytes", "no_rpc", "topic", "group", "max_snapshot_age",
+                "skip_bad_lines", "max_line_mib")
+    if (not isinstance(saved_args, dict) or (not declared_run and saved_args.get("run_id") != args.run_id)
+            or any(saved_args.get(k) != getattr(args, k) for k in settings)):
+        raise ValueError(f"Existing output has different extraction settings: {out}")
+    sizes = info.get("result_sizes")
+    for name in RESULT_FILES:
+        path = out / name
+        if not isinstance(sizes, dict) or not path.is_file() or path.stat().st_size != sizes.get(name):
+            raise ValueError(f"Existing result file is missing or has a different size: {path}")
 
 
 SCHEMA = """
@@ -322,7 +374,7 @@ CREATE TABLE dup_edges(topic TEXT, mid TEXT, node TEXT, session TEXT, peer TEXT,
  remote TEXT, tmin INTEGER, tmax INTEGER, n INTEGER,
  PRIMARY KEY(topic,mid,node,session,peer,remote)) WITHOUT ROWID;
 CREATE TABLE rpc(id INTEGER PRIMARY KEY, topic TEXT, wid TEXT, direction TEXT,
- node TEXT, session TEXT, peer TEXT, remote TEXT, ts INTEGER,
+ node TEXT, session TEXT, peer TEXT, agent TEXT, remote TEXT, ts INTEGER,
  clock TEXT, unc REAL, oid TEXT);
 CREATE INDEX rpc_message ON rpc(topic,wid);
 CREATE TABLE snapshots(ts INTEGER PRIMARY KEY, data TEXT, conflict INTEGER DEFAULT 0);
@@ -380,8 +432,8 @@ PREPARED_EVENT_SQL = {
         "tmin=min(tmin,excluded.tmin),tmax=max(tmax,excluded.tmax),n=n+1"
     ),
     "rpc": (
-        "INSERT INTO rpc(topic,wid,direction,node,session,peer,remote,ts,clock,unc,oid) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+        "INSERT INTO rpc(topic,wid,direction,node,session,peer,agent,remote,ts,clock,unc,oid) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
     ),
 }
 PREPARED_CONTROL_KEYS = ("rpc_records", "entries", "id_references", "truncated_records", "omitted_ids")
@@ -485,7 +537,7 @@ def prepare_event(e: dict, no_rpc: bool) -> PreparedEvent:
                             listed.add((t, w))
                 sql_kind = "rpc"
                 sql_rows = tuple(
-                    (t, w, direction, node, session, peer, remote, ts, clock, unc, text(fields.get("rpcObservationId")))
+                    (t, w, direction, node, session, peer, agent, remote, ts, clock, unc, text(fields.get("rpcObservationId")))
                     for t, w in listed
                 )
     return PreparedEvent(text(e.get("runId")), dedup_kind, dedup_params, kind, identity,
@@ -815,8 +867,8 @@ class Extractor:
                     apply_prepared_event(self, event)
         self.db.commit()
         self.progress("events complete", True)
-        if not self.run_id:
-            raise ValueError("No TraceEvent with a runId was found. Verify that the input is an original events.jsonl file.")
+        if not self.counts["unique_events"]:
+            raise ValueError(f"No matching TraceEvent with a runId was found for {self.run_id or 'this input'}.")
         self.db.executescript("""
         CREATE TABLE firsts AS
         SELECT * FROM (
@@ -957,8 +1009,19 @@ def clock_relation(a: dict, b: dict) -> str:
     if a.get("clock") == CLOCK_BASIS and b.get("clock") == CLOCK_BASIS:
         return "controller-offset-v1"
     if a.get("agent") and a.get("agent") == b.get("agent"):
-        return "same-agent-estimate"
+        return "same-agent-estimate" if not a.get("clock") and not b.get("clock") else "incompatible-clock-basis"
+    if a.get("node") and a.get("session") and (a["node"], a["session"]) == (b.get("node"), b.get("session")):
+        return "same-peer-estimate" if not a.get("clock") and not b.get("clock") else "incompatible-clock-basis"
     return "unverified-cross-agent"
+
+
+COMPARABLE_CLOCKS = {CLOCK_BASIS, "same-agent-estimate", "same-peer-estimate"}
+
+
+def comparable_delta_ms(start, end):
+    if start and end and clock_relation(start, end) in COMPARABLE_CLOCKS:
+        return (end["ts"] - start["ts"]) / NS_PER_MS
+    return None
 
 
 def resolve_hops(parents: dict[str,str], publisher: str, peer_issues: dict[str,bool], enabled: bool = True):
@@ -1113,18 +1176,19 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
 
     mw,fw,dw = Rows(message_rows),Rows(fanout_rows),Rows(duplicate_rows)
     pubs = [dict(r) for r in db.execute("SELECT * FROM pubs WHERE topic=? AND mid=? ORDER BY ts,id",(topic,mid))]
-    pub = pubs[0] if pubs else None
     # Different publication instances with the same ID are not one tree.
     ambiguous_pub = len({(p["node"],p["session"],p["ts"]) for p in pubs})>1
+    pub = pubs[0] if pubs and not ambiguous_pub else None
     if ambiguous_pub:
         counts["ambiguous_publication_messages"] += 1
     rows=[dict(r) for r in db.execute("SELECT f.*,s.n AS session_n FROM firsts f JOIN session_counts s USING(topic,mid,node) "
                                        "WHERE f.topic=? AND f.mid=?",(topic,mid))]
-    publisher=pub["node"] if pub else ""
+    publishers = {p["node"] for p in pubs}
+    publisher = next(iter(publishers)) if len(publishers) == 1 else ""
     for r in rows:
         r["grp"] = group_map.get(r["node"],r["grp"])
     rec={r["node"]:r for r in rows if r["node"]!=publisher}
-    if not pub:
+    if not pubs:
         counts["orphan_message_ids"] += 1
         counts["orphan_receivers"] += len(rec)
     parents={n:peer_map.get(r["remote"],"") for n,r in rec.items()}
@@ -1137,10 +1201,11 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
         issues[n]=r["session_n"]>1 or (pr is not None and bool(pr.get("peer")) and pr["peer"]!=r["remote"])
     hops=resolve_hops(parents,publisher,issues,bool(pub and not ambiguous_pub))
     adj,dist,graph=ex.graph_at(pub["ts"] if pub else None,publisher)
+    if ambiguous_pub:
+        graph["status"] = "ambiguous_publication"
     # Wire ID correlation is per topic + native pubsub ID, not application ID.
     wids={r["wire_id"] for r in rows if r["wire_id"]}
-    if pub and pub["wire_id"]:
-        wids.add(pub["wire_id"])
+    wids.update(p["wire_id"] for p in pubs if p["wire_id"])
     if not wids and mid.startswith("pubsub-"):
         wids.add(mid[len("pubsub-"):])
     rpc_by=defaultdict(list)
@@ -1150,9 +1215,9 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
         for r0 in db.execute("SELECT * FROM rpc WHERE topic=? AND wid=? ORDER BY ts,id",(topic,wid)):
             r=dict(r0)
             rpc_by[(r["node"],r["session"],r["direction"],r["remote"])].append(r)
-    sizes={int(r["payload"]) for r in ([pub] if pub else [])+rows if r.get("payload") is not None}
-    wires={int(r["wire"]) for r in ([pub] if pub else [])+rows if r.get("wire") is not None}
-    encodings={r["encoding"] for r in ([pub] if pub else [])+rows if r.get("encoding")}
+    sizes={int(r["payload"]) for r in pubs+rows if r.get("payload") is not None}
+    wires={int(r["wire"]) for r in pubs+rows if r.get("wire") is not None}
+    encodings={r["encoding"] for r in pubs+rows if r.get("encoding")}
     payload=next(iter(sizes)) if len(sizes)==1 else None
     size_source="recorded" if payload is not None else "unavailable"
     if not sizes and args.payload_bytes is not None:
@@ -1169,6 +1234,8 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
             continue
         p=parents[n]
         parent=pub if pub and p==publisher else rec.get(p)
+        if ambiguous_pub:
+            parent=None
         hop,status,safe=hops[n]
         if r["remote"] in peer_conflicts:
             status="ambiguous_parent_peer"
@@ -1177,13 +1244,13 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
         if pub and not ambiguous_pub:
             if r["encoding"]=="envelope" and r["latency_available"] and r["latency"] is not None and r["latency"]>=0:
                 latency,latbasis=r["latency"],"recorded-envelope"
-            elif clock_relation(pub,r)!="unverified-cross-agent" and raw_lat is not None and raw_lat>=0:
+            elif clock_relation(pub,r) in COMPARABLE_CLOCKS and raw_lat is not None and raw_lat>=0:
                 latency,latbasis=raw_lat,"log-time:"+clock_relation(pub,r)
         delta=(r["ts"]-parent["ts"])/NS_PER_MS if parent else None
         relation=clock_relation(parent,r) if parent else "no-parent-time"
         # Keep raw negative and unsynchronized differences in receiver CSV.
         # Summary samples use only nonnegative, comparable observations.
-        usable_delta=delta if delta is not None and delta>=0 and relation not in ("no-parent-time","unverified-cross-agent") and not issues[n] else None
+        usable_delta=delta if delta is not None and delta>=0 and relation in COMPARABLE_CLOCKS and not issues[n] else None
         uncertainty=None
         if parent and relation==CLOCK_BASIS and parent.get("unc") is not None and r["unc"] is not None:
             uncertainty=parent["unc"]+r["unc"]
@@ -1210,16 +1277,15 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
             recv_count=len(rr)
             if len(rr)==1:
                 rx=rr[0]
-                recv_to_app=(r["ts"]-rx["ts"])/NS_PER_MS
+                recv_to_app=comparable_delta_ms(rx,r)
                 rpcstatus="unique_recv_callback"
                 if parent:
                     ss=rpc_by.get((p,parent["session"],"send",r["peer"]),[])
                     send_count=len(ss)
                     if len(ss)==1:
                         sx=ss[0]
-                        parent_to_send=(sx["ts"]-parent["ts"])/NS_PER_MS
-                        if clock_relation(sx,rx)==CLOCK_BASIS or parent.get("agent") and parent["agent"]==r["agent"]:
-                            send_to_recv=(rx["ts"]-sx["ts"])/NS_PER_MS
+                        parent_to_send=comparable_delta_ms(parent,sx)
+                        send_to_recv=comparable_delta_ms(sx,rx)
                         rpcstatus="unique_endpoint_callbacks_not_global_rpc_id"
                     elif len(ss)>1:
                         rpcstatus="ambiguous_send_callbacks"
@@ -1250,15 +1316,15 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
     for (node,session),kinds in by_sender.items():
         ss=sorted(kinds["send"],key=lambda r:r["ts"])
         base=pub if pub and node==publisher else rec.get(node)
-        if base and base["session"]!=session:
+        if ambiguous_pub or (base and base["session"]!=session):
             base=None
         fw.writerow({**common,"topic":topic,"message_id":mid,"payload_bytes":payload,"node_id":node,
             "session_id":session,"peer_id":ss[0]["peer"] if ss else "", "send_callback_records":len(ss),
             "distinct_remote_peers":len({x["remote"] for x in ss}),"drop_callback_records":len(kinds["drop"]),
             "first_send_at":iso_ns(ss[0]["ts"]) if ss else "","last_send_at":iso_ns(ss[-1]["ts"]) if ss else "",
-            "send_callback_span_ms":(ss[-1]["ts"]-ss[0]["ts"])/NS_PER_MS if ss else None,
-            "first_receipt_to_first_send_ms":(ss[0]["ts"]-base["ts"])/NS_PER_MS if ss and base else None,
-            "first_receipt_to_last_send_ms":(ss[-1]["ts"]-base["ts"])/NS_PER_MS if ss and base else None})
+            "send_callback_span_ms":comparable_delta_ms(ss[0],ss[-1]) if ss else None,
+            "first_receipt_to_first_send_ms":comparable_delta_ms(base,ss[0]) if ss else None,
+            "first_receipt_to_last_send_ms":comparable_delta_ms(base,ss[-1]) if ss else None})
     for duplicate_index,dr0 in enumerate(db.execute("SELECT * FROM dup_edges WHERE topic=? AND mid=?",(topic,mid))):
         if duplicate_index % 64 == 0:
             check_worker_stop()
@@ -1267,7 +1333,7 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
         if args.group is not None and (first is None or first["grp"]!=args.group):
             continue
         source=peer_map.get(dr["remote"],"")
-        sh=0 if source and source==publisher else hops.get(source,(None,"",False))[0]
+        sh=0 if pub and source==publisher else hops.get(source,(None,"",False))[0]
         fh=hops.get(dr["node"],(None,"",False))[0]
         candidate=sh+1 if sh is not None else None
         contains=False
@@ -1456,7 +1522,7 @@ def summarize(ex: Extractor, out: Path):
             sr=sql_stats(db,"snapshot_ratio",matched,ps)
             age=sql_stats(db,"snapshot_age",matched,ps)
             message_mean=db.execute("SELECT AVG(h) FROM (SELECT AVG(hop) h FROM detail WHERE "+where+" GROUP BY mid)",ps).fetchone()[0]
-            extras=db.execute("SELECT SUM(parent_delta_raw<0),SUM(parent_clock='unverified-cross-agent'),SUM(hop<shortest) FROM detail WHERE "+where,ps).fetchone()
+            extras=db.execute("SELECT SUM(parent_delta_raw<0),SUM(parent_clock IN ('unverified-cross-agent','incompatible-clock-basis')),SUM(hop<shortest) FROM detail WHERE "+where,ps).fetchone()
             qw.writerow({**base,"receivers":n,"messages":nmsg,"hop_resolved":h["n"],"hop_resolved_fraction":ratio(h["n"],n),
                 "identity_safe_hops":safe["n"],"hop_mean_receiver_weighted":h["mean"],"hop_mean_message_weighted":message_mean,
                 "hop_p50":h["p50"],"hop_p90":h["p90"],"hop_p95":h["p95"],"hop_max":h["max"],"hop_mean_identity_safe":safe["mean"],
@@ -1480,7 +1546,7 @@ def summarize(ex: Extractor, out: Path):
                     extra=" AND send_to_recv>=0" if col=="send_to_recv" else ""
                     st=sql_stats(db,col,hw+extra,hp)
                     record.update({prefix+"_"+k:v for k,v in st.items()})
-                cnt=db.execute("SELECT SUM(parent_delta_raw<0),SUM(parent_clock='unverified-cross-agent'),SUM(send_to_recv<0),SUM(parent_to_send<0) FROM detail WHERE "+hw,hp).fetchone()
+                cnt=db.execute("SELECT SUM(parent_delta_raw<0),SUM(parent_clock IN ('unverified-cross-agent','incompatible-clock-basis')),SUM(send_to_recv<0),SUM(parent_to_send<0) FROM detail WHERE "+hw,hp).fetchone()
                 record.update(dict(zip(th[-4:],[v or 0 for v in cnt])))
                 tw.writerow(record)
         for row in db.execute("SELECT * FROM detail ORDER BY topic,mid,node"):
@@ -1564,7 +1630,7 @@ def summarize(ex: Extractor, out: Path):
             "reachability":"NOT computed: no fabricated population denominator or session-window reimplementation",
             "quantities_not_recorded":"per-message true write completion, pure queue dwell, validation duration, or physical link delay cannot be extracted from absent fields"
         },"implementation_sources":SOURCES}
-    (out/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
+    return manifest
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1575,6 +1641,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--local-current-root",type=Path,default=None,help="Optional: Controller local current-run root or a Run directory (includes late tails not yet archived)")
     p.add_argument("--verify-archive-sha256",action="store_true",help="Optional: verify all NAS archive segment SHA-256 hashes (reads all source data one additional time)")
     p.add_argument("--list-sources",action="store_true",help="List input files referenced by the manifest without parsing log records")
+    p.add_argument("--check-existing",action="store_true",help="Check an existing output against the selected Run, current inputs and extraction settings")
     p.add_argument("--out",required=True,type=Path,help="Empty output directory")
     p.add_argument("--run-id",default="",help="Analyze only this Run from mixed logs")
     p.add_argument("--label",default="",help="Experiment label to distinguish results, e.g. d6-200kb-r01")
@@ -1612,6 +1679,13 @@ def main(argv: list[str] | None=None) -> int:
     writer_guard=ExitStack()
     try:
         events,observations,metadata=locate_inputs(args)
+        declared_run = metadata.get("_nas_archive_direct", {}).get("manifest_run_id") or text(metadata.get("id"))
+        if declared_run and args.run_id and declared_run != args.run_id:
+            raise ValueError(f"Selected Run ID {args.run_id} differs from input metadata {declared_run}")
+        signature = input_signature(events, observations, metadata)
+        if args.check_existing:
+            check_existing(args.out.expanduser().resolve(), args, declared_run, signature)
+            return 0
         if args.list_sources:
             for name, sources in (("EVENTS", events), ("OBSERVATIONS", observations)):
                 print(f"[{name}] {len(sources)} files")
@@ -1631,19 +1705,30 @@ def main(argv: list[str] | None=None) -> int:
         ex.metadata=metadata
         if metadata.get("_nas_archive_direct", {}).get("manifest_run_id") and not args.local_current_root:
             ex.warnings.append("Only logs committed to the NAS manifest were read. Use --local-current-root if the Controller current-run contains an unarchived late tail.")
-        # Metadata is an identity hint, not a replacement for events.
-        if not ex.run_id and text(metadata.get("id")):
-            ex.run_id=metadata["id"]
+        if declared_run:
+            ex.run_id = declared_run
+            ex.explicit_run = False
         ex.ingest_events(events)
         ex.ingest_observations(observations)
         writer_guard.enter_context(output_write_lock(args))
         ex.progress("path analysis and result files", True)
         analyze(ex,out)
         ex.progress("summary files", True)
-        summarize(ex,out)
+        manifest = summarize(ex,out)
         ex.progress("finalizing database", True)
         ex.db.commit()
         ex.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        # Rediscover rotated logs and metadata. The initial pass already verified requested archive hashes.
+        recheck_args = argparse.Namespace(**vars(args))
+        recheck_args.verify_archive_sha256 = False
+        if signature != input_signature(*locate_inputs(recheck_args)):
+            raise ValueError("Input logs changed during extraction. Retry using a stable Run snapshot.")
+        manifest["input_signature"] = signature
+        manifest["result_sizes"] = {name: (out / name).stat().st_size for name in RESULT_FILES}
+        completed = out / "manifest.json"
+        pending = out / "manifest.json.tmp"
+        pending.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        pending.replace(completed)
         success=True
         print(f"Completed: {out}\nRun: {ex.run_id}\nMessage IDs: {ex.counts['analyzed_message_ids']:,}\n"
               "Files to inspect first: hop_quality.csv, hop_timing.csv, message_summary.csv")

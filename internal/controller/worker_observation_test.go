@@ -166,6 +166,33 @@ func assertObservationStagesReleased(t *testing.T, b *runWorkerBroker, path stri
 	}
 }
 
+func TestAppendAfterUnterminatedObservationRow(t *testing.T) {
+	for _, mode := range []string{"worker", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			s, broker, process, path, prefix := observationWorkerFixture(t, nil)
+			if err := os.Truncate(path, int64(len(prefix)-1)); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				var err error
+				if mode == "worker" {
+					err = process.Call(t.Context(), "small", nil, nil)
+				} else {
+					err = s.state.recordAnalysisObservation(broker.runID, time.Now().UTC())
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || !bytes.HasPrefix(data, prefix) || bytes.Count(data, []byte{'\n'}) != 3 {
+				t.Fatalf("unexpected boundaries after appending observations: %q, err=%v", data, err)
+			}
+			assertObservationStagesReleased(t, broker, path)
+		})
+	}
+}
+
 func TestWorkerObservationStreamsLargeGraphThroughActualIPC(t *testing.T) {
 	_, broker, process, path, prefix := observationWorkerFixture(t, nil)
 	var info workerObservationInfo
@@ -420,7 +447,7 @@ func (f *failingObservationFile) Truncate(size int64) error {
 }
 
 func TestWorkerObservationAppendRollsBackPartialWriteAndFsyncFailures(t *testing.T) {
-	for _, mode := range []string{"write", "fsync", "rollback", "cancel-after-prefix"} {
+	for _, mode := range []string{"write", "fsync", "rollback", "cancel-after-prefix", "separator-write", "separator-fsync", "separator-canceled", "separator-cancel-after-prefix"} {
 		t.Run(mode, func(t *testing.T) {
 			file, err := os.CreateTemp(t.TempDir(), "observations")
 			if err != nil {
@@ -428,6 +455,10 @@ func TestWorkerObservationAppendRollsBackPartialWriteAndFsyncFailures(t *testing
 			}
 			defer file.Close()
 			prefix := []byte("original complete row\n")
+			if strings.HasPrefix(mode, "separator-") {
+				prefix = prefix[:len(prefix)-1]
+				mode = strings.TrimPrefix(mode, "separator-")
+			}
 			if _, err := file.Write(prefix); err != nil {
 				t.Fatal(err)
 			}
@@ -448,9 +479,15 @@ func TestWorkerObservationAppendRollsBackPartialWriteAndFsyncFailures(t *testing
 			var source io.Reader = strings.NewReader(strings.Repeat("x", 128<<10))
 			if mode == "cancel-after-prefix" {
 				source = &cancelObservationReader{Reader: source, cancel: cancel}
+			} else if mode == "canceled" {
+				cancel()
 			}
 			err = appendObservationBytes(ctx, target, source, int64(len(prefix)), 128<<10)
-			if mode == "cancel-after-prefix" {
+			if mode == "canceled" {
+				if !errors.Is(err, context.Canceled) || target.writes != 0 {
+					t.Fatalf("already canceled transfer attempted to write: %v", err)
+				}
+			} else if mode == "cancel-after-prefix" {
 				if !errors.Is(err, context.Canceled) || target.writes == 0 {
 					t.Fatalf("partial copy cancellation was not exercised: %v", err)
 				}

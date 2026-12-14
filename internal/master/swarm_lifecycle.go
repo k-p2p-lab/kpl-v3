@@ -285,11 +285,6 @@ func (s *swarm) deploymentComposeFiles() ([]string, func(), error) {
 }
 
 func (s *swarm) deploy(ctx context.Context) error {
-	for _, key := range []string{"KPL_IMAGE", "KPL_CONTROL_NODE_ID", "KPL_USER", "KPL_PASSWORD", "GRAFANA_ADMIN_PASSWORD"} {
-		if s.config[key] == "" {
-			return fmt.Errorf("%s is required", key)
-		}
-	}
 	if err := s.a.Preflight(ctx, s.config, true); err != nil {
 		return err
 	}

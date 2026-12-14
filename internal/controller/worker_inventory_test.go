@@ -7,14 +7,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand"
+	"net/http"
 	"os"
 	"os/exec"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
+	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 	"github.com/k-p2p-lab/kpl-v3/internal/workerproc"
 )
 
@@ -40,6 +44,53 @@ func TestControllerInventoryWorkerHelper(t *testing.T) {
 		server := &Server{state: &state{nodes: map[string]model.Node{"sentinel": {ID: "sentinel"}}, experiments: make(map[string]model.Experiment)}}
 		client := &runWorkerClient{peer: peer, runID: peer.RunID(), ctx: ctx, server: server}
 		return func(callCtx context.Context, method string, input json.RawMessage) (any, error) {
+			if method == "poll-error" {
+				server.state.experiments[peer.RunID()] = model.Experiment{ID: peer.RunID(), State: "running"}
+				var calls atomic.Int32
+				client.observeLoop(callCtx, func() { calls.Add(1) })
+				if n := calls.Load(); n != 1 {
+					return nil, fmt.Errorf("expected one cancellation, got %d", n)
+				}
+				return server.state.experiments[peer.RunID()], nil
+			}
+			if method == "refresh-after-write-error" {
+				server.state.experiments[peer.RunID()] = model.Experiment{ID: peer.RunID(), State: "running"}
+				server.state.recordRunWriteError(peer.RunID(), io.ErrShortWrite)
+				if err := client.syncInventory(callCtx); err != nil {
+					return nil, err
+				}
+				return server.state.experiments[peer.RunID()], nil
+			}
+			if method == "publish-during-journal" {
+				server.worker = client
+				// Keep journal aggregation busy while the parent renews the
+				// Agent's heartbeat. The next poll must still reach the worker.
+				client.journalMu.Lock()
+				loopCtx, stop := context.WithCancel(callCtx)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					client.observeLoop(loopCtx, stop)
+				}()
+				defer func() {
+					stop()
+					client.journalMu.Unlock()
+					<-done
+				}()
+				tick := time.NewTicker(10 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-loopCtx.Done():
+						return nil, loopCtx.Err()
+					case <-tick.C:
+						if a, ok := server.agent("agent"); ok && a.State == model.AgentOnline {
+							phase := scenario.Phase{Action: "publish", Group: "workers", Count: 1, Topic: "topic", PayloadSize: 32}
+							return nil, server.runPublish(loopCtx, peer.RunID(), 2, phase, rand.New(rand.NewSource(1)))
+						}
+					}
+				}
+			}
 			if method == "topology-owner" {
 				var target model.Node
 				if err := json.Unmarshal(input, &target); err != nil {
@@ -82,20 +133,122 @@ func TestControllerInventoryWorkerHelper(t *testing.T) {
 	os.Exit(0)
 }
 
+func startRunInventoryHelper(t *testing.T, handler workerproc.Handler) *workerproc.Process {
+	t.Helper()
+	command := func(string) *exec.Cmd {
+		return exec.Command(os.Args[0], "-test.run=^TestControllerInventoryWorkerHelper$", "--", "inventory-helper")
+	}
+	process, err := workerproc.Start(t.Context(), "controller-inventory-test", struct{ RunID string }{"run"}, handler, workerproc.Options{Command: command})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = process.Close() })
+	return process
+}
+
+func TestWorkerInventoryKeepsUnreportedWriteErrors(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+	broker := &runWorkerBroker{server: s, runID: "run"}
+	t.Cleanup(func() { _ = broker.close() })
+	process := startRunInventoryHelper(t, broker.handle)
+	for _, state := range []string{"running", "completed"} {
+		s.state.mu.Lock()
+		s.state.experiments["run"] = model.Experiment{ID: "run", State: state, Phase: 4}
+		s.state.mu.Unlock()
+		var run model.Experiment
+		if err := process.Call(t.Context(), "refresh-after-write-error", nil, &run); err != nil {
+			t.Fatal(err)
+		}
+		if run.Phase != 4 || run.DataState != "incomplete" || !strings.Contains(run.IntegrityError, io.ErrShortWrite.Error()) {
+			t.Fatalf("refresh from %s returned phase %d, data=%q, failure=%q", state, run.Phase, run.DataState, run.IntegrityError)
+		}
+		if state == "completed" && (run.State != "failed" || run.Error != run.IntegrityError) || state == "running" && run.State != state {
+			t.Fatalf("refresh from %s returned state %q, error=%q", state, run.State, run.Error)
+		}
+	}
+}
+
+func TestWorkerInventoryAndJournalErrorsCancelOnce(t *testing.T) {
+	both := make(chan struct{})
+	var requests atomic.Int32
+	process := startRunInventoryHelper(t, func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
+		if method != "inventory" && method != "journal" {
+			return nil, fmt.Errorf("unexpected call %q", method)
+		}
+		if requests.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+			return nil, fmt.Errorf("injected %s failure", method)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var run model.Experiment
+	if err := process.Call(ctx, "poll-error", nil, &run); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 2 || !strings.Contains(run.IntegrityError, "injected") || run.DataState != "incomplete" {
+		t.Fatalf("requests=%d data=%q error=%q", requests.Load(), run.DataState, run.IntegrityError)
+	}
+	// A terminal update can cross the delivery of either side's failure.
+	for _, prior := range []string{"", "parent failure"} {
+		current := model.Experiment{ID: "run", IntegrityError: prior}
+		run.State = "completed"
+		mergeWorkerExperiment(&current, run)
+		want := run.IntegrityError
+		if prior != "" {
+			want = prior
+		}
+		if current.State != "failed" || current.Error != want || current.IntegrityError != want || current.DataState != "incomplete" {
+			t.Fatalf("terminal update with prior %q got state=%q data=%q error=%q", prior, current.State, current.DataState, current.Error)
+		}
+	}
+}
+
+func TestWorkerInventoryRenewsWhileJournalIsBusy(t *testing.T) {
+	var sent, polls atomic.Int32
+	s, _ := topologyFormationFixture(t, 2, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/nodes/node-0001/publish" {
+			t.Errorf("unexpected dispatch %s %s", r.Method, r.URL.Path)
+		}
+		sent.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	s.state.experiments["run"] = model.Experiment{ID: "run", State: "running"}
+	broker := &runWorkerBroker{server: s, runID: "run"}
+	t.Cleanup(func() { _ = broker.close() })
+	handler := func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "inventory" {
+			s.state.mu.Lock()
+			agent := s.state.agents["agent"]
+			agent.LastSeen = time.Now()
+			if polls.Add(1) == 1 {
+				agent.LastSeen = agent.LastSeen.Add(-2 * agentStaleAfter)
+			}
+			s.state.agents["agent"] = agent
+			s.state.mu.Unlock()
+		}
+		return broker.handle(ctx, method, raw)
+	}
+	process := startRunInventoryHelper(t, handler)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := process.Call(ctx, "publish-during-journal", nil, nil); err != nil || sent.Load() != 1 || polls.Load() < 2 {
+		t.Fatalf("polls=%d published=%d error=%v", polls.Load(), sent.Load(), err)
+	}
+}
+
 func TestWorkerTopologyConfirmsExpiredOwnerAgainstParentInventory(t *testing.T) {
 	s, _ := topologyFormationFixture(t, 1, nil)
 	s.state.experiments["run"] = model.Experiment{ID: "run", State: "running"}
 	target := s.state.nodes["node-0000"]
 	broker := &runWorkerBroker{server: s, runID: "run"}
 	t.Cleanup(func() { _ = broker.close() })
-	command := func(string) *exec.Cmd {
-		return exec.Command(os.Args[0], "-test.run=^TestControllerInventoryWorkerHelper$", "--", "inventory-helper")
-	}
-	process, err := workerproc.Start(t.Context(), "controller-inventory-test", struct{ RunID string }{"run"}, broker.handle, workerproc.Options{Command: command})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = process.Close() })
+	process := startRunInventoryHelper(t, broker.handle)
 	var owner model.Agent
 	if err := process.Call(t.Context(), "topology-owner", target, &owner); err != nil || owner.URL != s.state.agents["agent"].URL {
 		t.Fatalf("parent has a live owner: %+v, %v", owner, err)

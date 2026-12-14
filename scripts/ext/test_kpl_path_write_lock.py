@@ -228,6 +228,19 @@ class PathWriteLockTests(unittest.TestCase):
         path = self.control / "events.jsonl"
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
+    def test_segment_added_after_ingestion_prevents_completion(self):
+        rid = "run-new-segment"
+        self.start(rid, {"write_gate": True})
+        self.wait_marker("entered", rid)
+        segment = self.source(rid) / "events-segment-20261213T000000.000000000-a.jsonl"
+        event = {"runId": rid, "timestamp": "2026-11-16T00:00:00Z",
+                 "type": "peer_note", "eventId": "late-note"}
+        segment.write_text(json.dumps(event) + "\n", encoding="utf-8")
+        self.release("write", rid)
+        self.finish(rid, status=1)
+        self.assertIn("Input logs changed", self.log(rid))
+        self.assertFalse((self.out(rid) / "manifest.json").exists())
+
     def test_final_writers_serialize_while_other_runs_finish_ingestion(self):
         self.start("run-holder", {"write_gate": True})
         self.wait_marker("entered", "run-holder")

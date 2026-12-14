@@ -13,10 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
-const currentAnalysisVersion = 10
+const currentAnalysisVersion = 11
 const analysisJobLimit = 32
 const analysisJobFile = "analysis-job.json"
 const analysisResultFile = "analysis-result.json"
@@ -172,7 +173,13 @@ func writeAnalysisJSON(root *os.Root, name string, value any) error {
 }
 
 func (s *Server) persistAnalysisJob(status analysisJobStatus) error {
-	s.state.persistMu.Lock()
+	return s.persistAnalysisJobContext(context.Background(), status)
+}
+
+func (s *Server) persistAnalysisJobContext(ctx context.Context, status analysisJobStatus) error {
+	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+		return err
+	}
 	defer s.state.persistMu.Unlock()
 	root, err := s.analysisDirectory(status.RunID)
 	if err != nil {
@@ -189,7 +196,13 @@ func (s *Server) persistAnalysisJob(status analysisJobStatus) error {
 // Completed results survive restart. In-flight jobs are explicitly interrupted,
 // so a page reload cannot display an orphaned job as running forever.
 func (s *Server) loadAnalysisJob(id string) (*analysisJob, error) {
-	s.state.persistMu.Lock()
+	return s.loadAnalysisJobContext(context.Background(), id)
+}
+
+func (s *Server) loadAnalysisJobContext(ctx context.Context, id string) (*analysisJob, error) {
+	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+		return nil, err
+	}
 	defer s.state.persistMu.Unlock()
 	root, err := s.analysisDirectory(id)
 	if err != nil {
@@ -267,18 +280,22 @@ func (s *Server) startAnalysisJob(ctx context.Context, id string, refresh bool) 
 
 func (s *Server) startAnalysisJobExpected(ctx context.Context, id string, refresh bool, expected *analysisExpectation) (analysisJobStatus, error) {
 	// Use server lifetime, not the POST request context. Fence Add against shutdown.
-	s.cancelMu.Lock()
+	if err := contextlock.Lock(ctx, &s.cancelMu); err != nil {
+		return analysisJobStatus{}, err
+	}
 	defer s.cancelMu.Unlock()
-	if s.shuttingDown || ctx.Err() != nil {
+	if s.queueStoppingLocked() {
 		return analysisJobStatus{}, errors.New("Controller is shutting down")
 	}
-	s.analysisJobMu.Lock()
+	if err := contextlock.Lock(ctx, &s.analysisJobMu); err != nil {
+		return analysisJobStatus{}, err
+	}
 	defer s.analysisJobMu.Unlock()
-	existing, err := s.loadAnalysisJob(id)
+	existing, err := s.loadAnalysisJobContext(ctx, id)
 	if err != nil {
 		return analysisJobStatus{}, err
 	}
-	revision, err := s.runSourceRevision(id)
+	revision, err := s.runSourceRevisionContext(ctx, id)
 	if err != nil {
 		return analysisJobStatus{}, err
 	}
@@ -309,7 +326,7 @@ func (s *Server) startAnalysisJobExpected(ctx context.Context, id string, refres
 	if err != nil {
 		return analysisJobStatus{}, err
 	}
-	result, err := s.readSavedResult(runs, id)
+	result, err := s.readSavedResultContext(ctx, runs, id)
 	_ = runs.Close()
 	if err != nil {
 		return analysisJobStatus{}, err
@@ -328,7 +345,7 @@ func (s *Server) startAnalysisJobExpected(ctx context.Context, id string, refres
 		previous := existing.status
 		job.previous = &previous
 	}
-	if err := s.persistAnalysisJob(job.status); err != nil {
+	if err := s.persistAnalysisJobContext(ctx, job.status); err != nil {
 		return analysisJobStatus{}, err
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -710,8 +727,10 @@ func (s *Server) serveAnalysisArtifact(w http.ResponseWriter, r *http.Request, i
 // POST clients. Canceling their HTTP wait never cancels work shared by others.
 func (s *Server) waitAnalysisJob(ctx context.Context, id string) (analysisJobStatus, error) {
 	for {
-		s.analysisJobMu.Lock()
-		job, err := s.loadAnalysisJob(id)
+		if err := contextlock.Lock(ctx, &s.analysisJobMu); err != nil {
+			return analysisJobStatus{}, err
+		}
+		job, err := s.loadAnalysisJobContext(ctx, id)
 		if err != nil {
 			s.analysisJobMu.Unlock()
 			return analysisJobStatus{}, err

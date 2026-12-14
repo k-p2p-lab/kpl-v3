@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,6 +43,99 @@ func readJournalEvents(t *testing.T, directory, id string) []model.TraceEvent {
 	return events
 }
 
+func TestLateEventsAfterUnterminatedJournalRow(t *testing.T) {
+	for _, mode := range []string{"direct", "indexed", "archived", "archive-after-index", "legacy-index", "legacy-archived-index"} {
+		t.Run(mode, func(t *testing.T) {
+			s, commands := isolatedAnalysisServer(t)
+			const id = "late-events"
+			s.state.requestJournalRecovery = nil
+			resultFixture(t, s, id, "completed", time.Now().Add(-time.Minute).UTC())
+			path := filepath.Join(s.config.DataDir, currentRunsDirectory, id, "events.jsonl")
+			first := journalTestEvent(id, 1)
+			original, err := json.Marshal(first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "archived" {
+				archiveTestRun(t, s, id)
+			}
+			if mode != "direct" {
+				if err := s.rebuildJournalIndex(t.Context(), id); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "archive-after-index" || mode == "legacy-archived-index" {
+					archiveTestRun(t, s, id)
+				}
+				if strings.HasPrefix(mode, "legacy-") {
+					// A previous release could have completed reconstruction
+					// before we started recording the final row boundary.
+					root, db, err := openJournalIndex(filepath.Dir(path))
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = db.Update(func(tx *bolt.Tx) error {
+						return tx.Bucket([]byte("meta")).Delete([]byte(journalSeparatorKey))
+					})
+					if err := errors.Join(err, db.Close(), root.Close()); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.state.appendJournalEvents(id, []model.TraceEvent{first}); err != nil {
+						t.Fatalf("duplicate needs no new bytes: %v", err)
+					}
+					if err := s.state.appendJournalEvents(id, []model.TraceEvent{journalTestEvent(id, 2)}); !errors.Is(err, errJournalIndexRequired) {
+						t.Fatalf("new rows require checking the legacy boundary: %v", err)
+					}
+					if err := s.rebuildJournalIndex(t.Context(), id); err != nil {
+						t.Fatal(err)
+					}
+					if len(commands()) != 1 {
+						t.Fatal("checking the last byte rebuilt the whole identity index")
+					}
+				}
+				// A retry without any new data must not consume the separator.
+				if err := s.state.appendJournalEvents(id, []model.TraceEvent{first}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := append(bytes.Clone(original), '\n')
+			for _, seq := range []uint64{2, 3} {
+				next := journalTestEvent(id, seq)
+				if mode == "direct" {
+					err = s.state.persistEvents(id, []model.TraceEvent{next})
+				} else {
+					err = s.state.appendJournalEvents(id, []model.TraceEvent{first, next, next})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := json.Marshal(next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = append(append(want, b...), '\n')
+			}
+			snapshot, err := s.captureResultFilesContext(t.Context(), id, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snapshot.close()
+			for _, file := range snapshot.files {
+				if file.name == "events.jsonl" {
+					got, err := io.ReadAll(file.reader())
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("late append changed row boundaries: got %d bytes, want %d, err=%v", len(got), len(want), err)
+					}
+					return
+				}
+			}
+			t.Fatal("missing journal")
+		})
+	}
+}
+
 func TestJournalDiskIdentitySurvivesRestartAndSequenceHoles(t *testing.T) {
 	directory := t.TempDir()
 	for range 3 {
@@ -61,6 +155,206 @@ func TestJournalDiskIdentitySurvivesRestartAndSequenceHoles(t *testing.T) {
 	}
 }
 
+func writeLegacyJournalFixture(t *testing.T, dir, mode string, event model.TraceEvent) []byte {
+	t.Helper()
+	// Either event produced exactly this key with the original encoder.
+	old := sha256.Sum256([]byte("peer\x00session:session:7"))
+	data, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, '\n')
+	intent := pendingJournalAppend{Data: data, Keys: [][]byte{old[:]}, SHA256: journalDataChecksum(data)}
+	encoded, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, db, err := openJournalIndex(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		meta, err := tx.CreateBucket([]byte("meta"))
+		if err != nil {
+			return err
+		}
+		active := []byte("events")
+		bucket, err := tx.CreateBucket(active)
+		if err != nil {
+			return err
+		}
+		if err := meta.Put([]byte("ready"), []byte{1}); err != nil {
+			return err
+		}
+		if err := meta.Put([]byte("active"), active); err != nil {
+			return err
+		}
+		switch mode {
+		case "pending-db":
+			return meta.Put([]byte("pending"), encoded)
+		case "pending-file":
+			return nil
+		}
+		return bucket.Put(old[:], []byte{1})
+	})
+	db.Close()
+	root.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := data
+	if strings.HasPrefix(mode, "pending-") {
+		prefix = data[:len(data)/2]
+	}
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), prefix, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if mode == "pending-file" {
+		if err := os.WriteFile(filepath.Join(dir, journalPendingFile), encoded, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return data
+}
+
+func TestJournalUpgradeChecksReceiptsBeyondFirstPage(t *testing.T) {
+	s, _ := isolatedAnalysisServer(t)
+	dir := t.TempDir()
+	stage := []byte("rebuild-typed")
+	root, db, err := openJournalIndex(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		meta, err := tx.CreateBucket([]byte("meta"))
+		if err != nil {
+			return err
+		}
+		if err := meta.Put([]byte("ready"), []byte{1}); err != nil {
+			return err
+		}
+		if err := meta.Put([]byte("active"), []byte("events")); err != nil {
+			return err
+		}
+		old, err := tx.CreateBucket([]byte("events"))
+		if err != nil {
+			return err
+		}
+		current, err := tx.CreateBucket(stage)
+		if err != nil {
+			return err
+		}
+		for i := 1; i <= journalKeyPageSize+1; i++ {
+			key := legacyJournalEventKey(journalTestEvent("run", uint64(i)))
+			if err := old.Put(key, []byte{1}); err != nil {
+				return err
+			}
+			if err := current.Put(key, []byte{1}); err != nil {
+				return err
+			}
+		}
+		last, _ := old.Cursor().Last()
+		return current.Delete(last)
+	})
+	db.Close()
+	root.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.verifyLegacyJournalKeys(t.Context(), dir, stage); err == nil || !strings.Contains(err.Error(), "missing an indexed event") {
+		t.Fatalf("missing last key went undetected: %v", err)
+	}
+}
+
+func TestJournalUpgradesAmbiguousKeysAfterRecoveringLegacyIntent(t *testing.T) {
+	for _, mode := range []string{"local", "archive", "pending-file", "pending-db", "events-only", "missing-events", "wrong-events"} {
+		t.Run(mode, func(t *testing.T) {
+			s, commands := isolatedAnalysisServer(t)
+			s.state.requestJournalRecovery = nil
+			const id = "old-keys"
+			if mode != "events-only" {
+				resultFixture(t, s, id, "completed", time.Now().Add(-time.Minute).UTC())
+			}
+			session := journalTestEvent(id, 7)
+			legacy := session
+			legacy.SessionID, legacy.Sequence, legacy.EventID = "", 0, "session:session:7"
+			first, second := session, legacy
+			if mode == "archive" || mode == "pending-db" {
+				first, second = second, first
+			}
+			dir := filepath.Join(s.config.DataDir, currentRunsDirectory, id)
+			data := writeLegacyJournalFixture(t, dir, mode, first)
+			if mode == "archive" {
+				archiveTestRun(t, s, id)
+			}
+			incomplete := mode == "missing-events" || mode == "wrong-events"
+			if incomplete {
+				var damaged []byte
+				if mode == "wrong-events" {
+					other, _ := json.Marshal(journalTestEvent(id, 8))
+					damaged = append(other, '\n')
+				}
+				if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), damaged, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.rebuildJournalIndex(t.Context(), id); err == nil {
+					t.Fatal("replaced a populated legacy index from an incomplete log")
+				}
+				if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			retry := []model.TraceEvent{first, second, first, second}
+			if err := s.state.appendJournalEvents(id, retry); !errors.Is(err, errJournalIndexRequired) {
+				t.Fatalf("ambiguous index admitted a batch before reconstruction: %v", err)
+			}
+			if mode != "archive" {
+				if stored, err := os.ReadFile(filepath.Join(dir, "events.jsonl")); err != nil || !bytes.Equal(stored, data) {
+					t.Fatalf("recovery changed the old row or appended before reconstruction: %q %v", stored, err)
+				}
+			}
+			for range 2 {
+				if err := s.rebuildJournalIndex(t.Context(), id); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.state.appendJournalEvents(id, retry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantAttempts := 1
+			if incomplete {
+				wantAttempts++
+			}
+			if len(commands()) != wantAttempts {
+				t.Fatalf("expected %d queued reconstructions, got %d", wantAttempts, len(commands()))
+			}
+			if mode == "events-only" {
+				if stored := readJournalEvents(t, s.config.DataDir, id); len(stored) != 2 || stored[1].EventID != second.EventID {
+					t.Fatalf("standalone event log changed: %v", stored)
+				}
+				return
+			}
+			snapshot, err := s.captureResultFilesContext(t.Context(), id, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snapshot.close()
+			next, _ := json.Marshal(second)
+			want := append(append(bytes.Clone(data), next...), '\n')
+			for _, file := range snapshot.files {
+				if file.name == "events.jsonl" {
+					got, err := io.ReadAll(file.reader())
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("upgraded journal %q, want %q, error %v", got, want, err)
+					}
+					return
+				}
+			}
+			t.Fatal("missing journal after reconstruction")
+		})
+	}
+}
+
 func TestJournalWALCrashHelper(t *testing.T) {
 	if len(os.Args) < 4 || os.Args[len(os.Args)-3] != "journal-wal-crash" {
 		return
@@ -71,9 +365,35 @@ func TestJournalWALCrashHelper(t *testing.T) {
 		os.Exit(2)
 	}
 	event := journalTestEvent("run", 1)
+	event.Fields = map[string]any{"revision": uint64(9007199254740993)}
 	var data bytes.Buffer
+	var offset int64
+	if strings.HasPrefix(mode, "separator-") {
+		mode = strings.TrimPrefix(mode, "separator-")
+		first := journalTestEvent("run", 2)
+		prefix, _ := json.Marshal(first)
+		name := "events.jsonl"
+		offset = int64(len(prefix))
+		if strings.HasPrefix(mode, "sealed-") {
+			mode = strings.TrimPrefix(mode, "sealed-")
+			name = "events-segment-first.jsonl"
+			offset = 0
+		}
+		if err := root.WriteFile(name, prefix, 0600); err != nil {
+			os.Exit(2)
+		}
+		if err := db.Update(func(tx *bolt.Tx) error {
+			if err := journalActiveBucket(tx).Put(journalEventKey(first), []byte{1}); err != nil {
+				return err
+			}
+			return setJournalBoundary(tx.Bucket([]byte("meta")), true)
+		}); err != nil {
+			os.Exit(2)
+		}
+		data.WriteByte('\n')
+	}
 	_ = json.NewEncoder(&data).Encode(event)
-	pending := pendingJournalAppend{Data: data.Bytes(), Keys: [][]byte{journalEventKey(event)}, SHA256: journalDataChecksum(data.Bytes())}
+	pending := pendingJournalAppend{Offset: offset, Data: data.Bytes(), Keys: [][]byte{journalEventKey(event)}, SHA256: journalDataChecksum(data.Bytes())}
 	var intentErr error
 	if mode == "legacy-intent" {
 		encoded, _ := json.Marshal(pending)
@@ -84,12 +404,19 @@ func TestJournalWALCrashHelper(t *testing.T) {
 	if intentErr != nil {
 		os.Exit(2)
 	}
-	if mode != "before-write" {
+	if mode == "after-index" {
+		// Keep the intent file in place after the identity commit.
+		if err := commitJournalAppend(root, db, pending, false); err != nil {
+			os.Exit(2)
+		}
+	} else if mode != "before-write" {
 		length := data.Len()
 		if mode == "partial-write" {
 			length /= 2
+		} else if mode == "lf-only" {
+			length = 1
 		}
-		file, err := root.OpenFile("events.jsonl", os.O_CREATE|os.O_WRONLY, 0644)
+		file, err := root.OpenFile("events.jsonl", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			os.Exit(2)
 		}
@@ -116,11 +443,55 @@ func TestJournalWALRecoversProcessLossAtEveryAppendBoundary(t *testing.T) {
 			if events := readJournalEvents(t, directory, "run"); len(events) != 1 || events[0].Sequence != 1 {
 				t.Fatalf("WAL lost or duplicated acknowledged source: %+v", events)
 			}
+			if !s.state.archivePending["run"] || s.state.resultsRevision.Load() == 0 {
+				t.Fatal("recovered duplicate-only retry did not schedule archival and refresh storage state")
+			}
+			recent, err := json.Marshal(s.state.recentEvents())
+			if err != nil || !bytes.Contains(recent, []byte(`"revision":9007199254740993`)) {
+				t.Fatalf("recovered event changed the original revision: %s err=%v", recent, err)
+			}
 			if len(s.state.journalIndices) != 0 || len(s.state.runMetrics) != 0 {
 				t.Fatal("crash recovery reconstructed a main-process raw index")
 			}
 			if _, err := os.Stat(filepath.Join(directory, currentRunsDirectory, "run", journalPendingFile)); !os.IsNotExist(err) {
 				t.Fatalf("acknowledged append retained its write-ahead batch: %v", err)
+			}
+		})
+	}
+}
+
+func TestJournalWALRestoresOneSeparatorAcrossProcessLoss(t *testing.T) {
+	for _, mode := range []string{"before-write", "lf-only", "partial-write", "after-fsync", "after-index", "sealed-before-write", "sealed-lf-only", "sealed-partial-write", "sealed-after-fsync", "sealed-after-index"} {
+		t.Run(mode, func(t *testing.T) {
+			directory := t.TempDir()
+			command := exec.Command(os.Args[0], "-test.run=^TestJournalWALCrashHelper$", "--", "journal-wal-crash", directory, "separator-"+mode)
+			if err := command.Run(); err == nil || command.ProcessState.ExitCode() != 23 {
+				t.Fatalf("crash fixture: %v", err)
+			}
+			s := New(ServerConfig{DataDir: directory, RunWorkers: true}, nil)
+			var want bytes.Buffer
+			for _, sequence := range []uint64{2, 1, 3} {
+				event := journalTestEvent("run", sequence)
+				if sequence == 1 {
+					event.Fields = map[string]any{"revision": uint64(9007199254740993)}
+				}
+				if err := s.state.appendJournalEvents("run", []model.TraceEvent{event, event}); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.NewEncoder(&want).Encode(event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := os.ReadFile(filepath.Join(directory, currentRunsDirectory, "run", "events.jsonl"))
+			if strings.HasPrefix(mode, "sealed-") {
+				prefix, readErr := os.ReadFile(filepath.Join(directory, currentRunsDirectory, "run", "events-segment-first.jsonl"))
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				got = append(prefix, got...)
+			}
+			if err != nil || !bytes.Equal(got, want.Bytes()) {
+				t.Fatalf("separator lost or duplicated: got %d bytes, want %d, err=%v", len(got), want.Len(), err)
 			}
 		})
 	}
@@ -144,7 +515,7 @@ func TestJournalLargeAcknowledgedBatchDoesNotLeaveWALBlobInIdentityDatabase(t *t
 }
 
 func TestJournalDamagedIntentCannotCreateOrOverwriteCanonicalEvidence(t *testing.T) {
-	for _, mode := range []string{"empty", "checksum"} {
+	for _, mode := range []string{"empty", "checksum", "missing-key", "extra-key", "changed-key", "foreign", "overflow", "blank", "joined", "missing-lf", "extra-lf", "missing-prefix"} {
 		t.Run(mode, func(t *testing.T) {
 			directory := t.TempDir()
 			command := exec.Command(os.Args[0], "-test.run=^TestJournalWALCrashHelper$", "--", "journal-wal-crash", directory, "before-write")
@@ -153,7 +524,7 @@ func TestJournalDamagedIntentCannotCreateOrOverwriteCanonicalEvidence(t *testing
 			}
 			path := filepath.Join(directory, currentRunsDirectory, "run", journalPendingFile)
 			var damaged []byte
-			if mode == "checksum" {
+			if mode != "empty" {
 				encoded, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
@@ -162,7 +533,37 @@ func TestJournalDamagedIntentCannotCreateOrOverwriteCanonicalEvidence(t *testing
 				if err := json.Unmarshal(encoded, &pending); err != nil {
 					t.Fatal(err)
 				}
-				pending.Data[0] = '!'
+				switch mode {
+				case "checksum":
+					pending.Data[0] = '!'
+				case "missing-key":
+					pending.Keys = nil
+				case "extra-key":
+					pending.Keys = append(pending.Keys, journalEventKey(journalTestEvent("run", 2)))
+				case "changed-key":
+					pending.Keys[0][0] ^= 1
+				case "foreign":
+					pending.Data = bytes.Replace(pending.Data, []byte("\"run\""), []byte("\"other\""), 1)
+				case "overflow":
+					pending.Data = bytes.Replace(pending.Data, []byte("9007199254740993"), []byte("1e400"), 1)
+				case "blank":
+					pending.Data = []byte{'\n'}
+					pending.Keys = nil
+				case "joined":
+					second := journalTestEvent("run", 2)
+					raw, _ := json.Marshal(second)
+					pending.Data = append(append(bytes.TrimSuffix(pending.Data, []byte{'\n'}), raw...), '\n')
+					pending.Keys = append(pending.Keys, journalEventKey(second))
+				case "missing-lf":
+					pending.Data = bytes.TrimSuffix(pending.Data, []byte{'\n'})
+				case "extra-lf":
+					pending.Data = append([]byte{'\n'}, pending.Data...)
+				case "missing-prefix":
+					pending.Offset = 1
+				}
+				if mode != "checksum" {
+					pending.SHA256 = journalDataChecksum(pending.Data)
+				}
 				damaged, _ = json.Marshal(pending)
 			}
 			if err := os.WriteFile(path, damaged, 0600); err != nil {

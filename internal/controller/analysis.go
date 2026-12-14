@@ -53,7 +53,7 @@ type resultAnalysis struct {
 	ObservationCount    int                   `json:"observationCount"`
 }
 
-func (s *Server) handleResultAnalysis(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) handleResultAnalysis(lifetime context.Context, w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
 		return
@@ -68,9 +68,9 @@ func (s *Server) handleResultAnalysis(w http.ResponseWriter, r *http.Request, id
 		writeError(w, http.StatusGatewayTimeout, err.Error())
 		return
 	}
-	// Submission is durable across requester cancellation, like the POST API.
-	// The shared work queue owns cancellation during Controller shutdown.
-	_, err := s.startAnalysisJob(context.WithoutCancel(r.Context()), id, false)
+	// As in the POST API, the Controller owns the shared job. A caller
+	// disconnect only cancels its own wait for the result.
+	_, err := s.startAnalysisJob(lifetime, id, false)
 	if err != nil {
 		if errors.Is(err, errResultNotFound) {
 			http.NotFound(w, r)

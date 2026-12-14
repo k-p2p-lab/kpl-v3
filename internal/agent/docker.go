@@ -36,6 +36,7 @@ const (
 var (
 	errDockerCleanup         = errors.New("Docker cleanup failed")
 	errDockerCreateUncertain = errors.New("Peer create outcome is unconfirmed")
+	errPeerContainerExit     = errors.New("peer container exited")
 	dockerNetworkName        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 	dockerContainerID        = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	dockerPeerName           = regexp.MustCompile(`^kpl-peer-[a-f0-9]{20}-[a-f0-9]{12}$`)
@@ -125,6 +126,15 @@ type dockerAdmissionHooks struct {
 	created func(string) error
 }
 
+// Keep the startup failure separate from cleanup, which can succeed on a retry.
+// Callers checking the returned error can still inspect both causes.
+type dockerCreateFailure struct {
+	start, cleanup error
+}
+
+func (e *dockerCreateFailure) Error() string   { return errors.Join(e.start, e.cleanup).Error() }
+func (e *dockerCreateFailure) Unwrap() []error { return []error{e.start, e.cleanup} }
+
 func (d *dockerRuntime) createWithAdmission(ctx context.Context, node model.Node, configData []byte, admitted func(time.Time), hooks ...dockerAdmissionHooks) (id, apiURL string, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", "", err
@@ -184,16 +194,13 @@ func (d *dockerRuntime) createWithAdmission(ctx context.Context, node model.Node
 			var observed string
 			observed, cleanupErr = d.removeUncertainCreate(cleanupCtx, name, node, lifecycle.created)
 			if observed != "" {
-				cleanupTarget, uncertain = observed, false
+				cleanupTarget = observed
 			}
 		} else {
 			cleanupErr = d.remove(cleanupCtx, cleanupTarget)
 		}
 		if cleanupErr != nil {
-			if uncertain {
-				err = errors.Join(err, errDockerCreateUncertain)
-			}
-			err = errors.Join(err, fmt.Errorf("%w for peer container %s: %w", errDockerCleanup, cleanupTarget, cleanupErr))
+			err = &dockerCreateFailure{start: err, cleanup: fmt.Errorf("%w: %w", errDockerCleanup, cleanupErr)}
 			// Preserve the exact attempt ID/name so stop-all can retry a
 			// transient cleanup failure without touching unrelated peers.
 			id, apiURL = cleanupTarget, ""
@@ -233,7 +240,7 @@ func (d *dockerRuntime) createWithAdmission(ctx context.Context, node model.Node
 		if errors.As(err, &commandErr) && !commandErr.started {
 			issued, uncertain = false, false
 		}
-		return "", "", fmt.Errorf("create peer container: %w", err)
+		return "", "", err
 	}
 	id = strings.TrimSpace(string(output))
 	if !dockerContainerID.MatchString(id) {
@@ -340,9 +347,9 @@ func (d *dockerRuntime) wait(ctx context.Context, id string) error {
 		defer cancel()
 		logs, logErr := d.run(logCtx, nil, "logs", "--tail", "30", id)
 		if logErr == nil && len(bytes.TrimSpace(logs)) != 0 {
-			return fmt.Errorf("peer container exited with code %d: %s", code, bytes.TrimSpace(logs))
+			return fmt.Errorf("%w with code %d: %s", errPeerContainerExit, code, bytes.TrimSpace(logs))
 		}
-		return fmt.Errorf("peer container exited with code %d", code)
+		return fmt.Errorf("%w with code %d", errPeerContainerExit, code)
 	}
 	return nil
 }
@@ -386,7 +393,7 @@ func (d *dockerRuntime) removeUncertainCreate(ctx context.Context, name string, 
 	}
 	if observed != nil {
 		if err := observed(identity.ID); err != nil {
-			return "", fmt.Errorf("%w: persist observed Peer container identity: %w", errDockerCreateUncertain, err)
+			return "", fmt.Errorf("%w: persist observed Peer container identity for %s: %w", errDockerCreateUncertain, name, err)
 		}
 	}
 	return identity.ID, d.remove(ctx, identity.ID)

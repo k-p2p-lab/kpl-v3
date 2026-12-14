@@ -108,17 +108,20 @@ func (s *Server) resumeScenarioBatch(parent context.Context, id string, retry bo
 }
 
 func (s *Server) resumeScenarioBatchExpected(parent context.Context, id string, retry bool, expectedRunIDs []string) (model.Experiment, error) {
-	s.cancelMu.Lock()
+	if err := contextlock.Lock(parent, &s.cancelMu); err != nil {
+		return model.Experiment{}, err
+	}
 	defer s.cancelMu.Unlock()
 	if s.queueStoppingLocked() {
 		return model.Experiment{}, errors.New("controller is shutting down")
 	}
-	if err := parent.Err(); err != nil {
+	if err := contextlock.Lock(parent, &s.analysisJobMu); err != nil {
 		return model.Experiment{}, err
 	}
-	s.analysisJobMu.Lock()
 	defer s.analysisJobMu.Unlock()
-	s.state.persistMu.Lock()
+	if err := contextlock.Lock(parent, &s.state.persistMu); err != nil {
+		return model.Experiment{}, err
+	}
 	recoveryErr := s.rollbackBatchExtensionLocked(id)
 	s.state.persistMu.Unlock()
 	if recoveryErr != nil {
@@ -140,7 +143,9 @@ func (s *Server) resumeScenarioBatchExpected(parent context.Context, id string, 
 	}
 	members := currentBatchMembers(allMembers)
 	sort.Slice(members, func(i, j int) bool { return members[i].Iteration < members[j].Iteration })
-	s.state.persistMu.Lock()
+	if err := contextlock.Lock(parent, &s.state.persistMu); err != nil {
+		return model.Experiment{}, err
+	}
 	defer s.state.persistMu.Unlock()
 	// A lost manifest can hide an active member from the filesystem listing,
 	// including legacy groups without a durable Current ID for that slot.
@@ -375,6 +380,7 @@ func (s *Server) resumeScenarioBatchExpected(parent context.Context, id string, 
 		next.Phase, next.ActiveJobs, next.CompletedJobs, next.FailedJobs, next.CanceledJobs = 0, 0, 0, 0, 0
 		next.StartedAt, next.FinishedAt, next.Timing = time.Time{}, time.Time{}, nil
 		if retry {
+			next.PeerNetworkID = ""
 			var nonce [16]byte
 			if _, err := cryptorand.Read(nonce[:]); err != nil {
 				return model.Experiment{}, err
@@ -555,7 +561,7 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 		}
 		if err == nil {
 			stage = "final Agent telemetry and worker drain"
-			err = s.drainRunTelemetry(drainCtx, runID)
+			err = s.drainRunAgents(drainCtx, runID, true)
 		}
 		if err != nil {
 			drainCancel()

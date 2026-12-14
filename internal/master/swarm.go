@@ -800,11 +800,7 @@ func (s *swarm) inspectImage(ctx context.Context) error {
 	if image == "" {
 		return usageError("configure KPL_IMAGE or supply an image reference to inspect")
 	}
-	configured := s.configuredImage
-	if configured == "" {
-		configured = s.config["KPL_IMAGE"]
-	}
-	fmt.Fprintf(s.a.Stdout, "Configured image: %s\nInspecting local image: %s\n", configured, image)
+	fmt.Fprintf(s.a.Stdout, "Configured image: %s\nInspecting local image: %s\n", knownVersionField(s.configuredImage), image)
 	out, err := s.output(ctx, "image", "inspect", "--format", "{{json .}}", image)
 	if err != nil {
 		return fmt.Errorf("inspect local image (no image was pulled or changed): %w", err)

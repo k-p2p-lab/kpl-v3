@@ -177,7 +177,12 @@ func TestProjectionMetricsKeepCounterOwnersAndDeletionFences(t *testing.T) {
 	s, _ := projectionDiskFixture(t, 4, 2)
 	const topic = "topic-0000"
 	s.state.metrics.observeEvent(model.TraceEvent{RunID: "projection-000", AgentID: "agent", Type: "publish", Topic: topic})
-	s.state.metrics.restoreSealedCounters("projection-001", []workerCounterSeries{{Family: "events", Labels: []string{"projection-001", "agent", "publish", topic}, Value: 5}})
+	for range 5 {
+		s.state.metrics.observeEvent(model.TraceEvent{RunID: "projection-001", AgentID: "agent", Type: "publish", Topic: topic})
+	}
+	if _, err := s.state.metrics.sealRunCounters("projection-001"); err != nil {
+		t.Fatal(err)
+	}
 	cached, err := s.state.readWorkerSummary("projection-002")
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +212,7 @@ func TestProjectionMetricsKeepCounterOwnersAndDeletionFences(t *testing.T) {
 }
 
 func TestProjectionMetricsRejectDamagedSummaryAndNodeCounts(t *testing.T) {
-	for _, damage := range []string{"json", "identity", "negative-node-count", "overflow-node-count"} {
+	for _, damage := range []string{"json", "identity", "unknown-counter", "short-labels", "wrong-counter-owner", "negative-node-count", "overflow-node-count"} {
 		t.Run(damage, func(t *testing.T) {
 			s, _ := projectionDiskFixture(t, 1, 1)
 			const id = "projection-000"
@@ -226,6 +231,12 @@ func TestProjectionMetricsRejectDamagedSummaryAndNodeCounts(t *testing.T) {
 				switch damage {
 				case "identity":
 					summary.RunID = "wrong-run"
+				case "unknown-counter":
+					summary.Counters[0].Family = "unknown"
+				case "short-labels":
+					summary.Counters[0].Labels = nil
+				case "wrong-counter-owner":
+					summary.Counters[0].Labels[0] = "another-run"
 				case "negative-node-count":
 					summary.Nodes[0].Count = -1
 				case "overflow-node-count":

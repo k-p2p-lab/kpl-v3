@@ -145,14 +145,18 @@ func (s *Server) publishWorkerSummaryContext(ctx context.Context, summary runWor
 			summary.Counters = old.Counters
 		}
 	}
-	if err := writeAnalysisJSON(root, workerSummaryFile, summary); err != nil {
+	if err := summary.persist(root); err != nil {
 		return err
 	}
 	s.state.mu.Lock()
-	if s.state.workerSummaries == nil {
-		s.state.workerSummaries = make(map[string]runWorkerSummary)
+	if summary.Retired {
+		delete(s.state.workerSummaries, summary.RunID)
+	} else {
+		if s.state.workerSummaries == nil {
+			s.state.workerSummaries = make(map[string]runWorkerSummary)
+		}
+		s.state.workerSummaries[summary.RunID] = summary
 	}
-	s.state.workerSummaries[summary.RunID] = summary
 	if s.state.summaryDue == nil {
 		s.state.summaryDue = make(map[string]time.Time)
 	}
@@ -171,7 +175,7 @@ func (s *Server) publishWorkerSummaryContext(ctx context.Context, summary runWor
 	}
 	s.state.mu.Unlock()
 	if summary.Retired {
-		s.state.releaseRetiredSummary(summary.RunID)
+		s.state.metrics.releaseSealedCounters(summary.RunID)
 	}
 	s.state.notify()
 	return nil

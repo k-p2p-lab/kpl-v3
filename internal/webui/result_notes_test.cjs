@@ -149,6 +149,25 @@ test('closing a pending load aborts it; a late response cannot overwrite another
   assert.equal(f.el('#resultNoteID').textContent, 'run-b');
  });
 
+test('a queued close cannot abort the note opened in its place', async () => {
+  let finish, firstSignal;
+  const f = fixture(async (path, {signal}) => {
+    if (path.includes('run-b')) return {text:'Run B', revision:'b'};
+    firstSignal = signal;
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const first = f.editor.open(run);
+  const dialog = f.el('#resultNoteDialog');
+  dialog.open = false;
+  const next = f.editor.open({id:'run-b'});
+  dialog.emit('close');
+  finish({text:'Run A', revision:'a'});
+  await Promise.all([first, next]);
+  assert.equal(firstSignal.aborted, true);
+  assert.equal(f.el('#resultNoteText').value, 'Run B');
+  assert.equal(f.el('#resultNoteText').disabled, false);
+});
+
 test('saving disables duplicate submissions and closing until the response arrives', async () => {
   let finishSave, writes = 0;
   const f = fixture(async (_path, options) => {

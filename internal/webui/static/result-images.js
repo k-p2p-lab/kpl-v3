@@ -122,10 +122,11 @@
     const points = [];
     let end = 0;
     for (const bin of bins) {
-      const x = (Date.parse(bin.at) - origin) / 1000;
+      const elapsedMs = Date.parse(bin.at) - origin;
+      const x = elapsedMs / 1000;
       if (x > end) points.push({ x: end, y: 0 }, { x, y: 0 });
       points.push({ x, y: finite(bin[key]) ? bin[key] / width : null });
-      end = x + width;
+      end = (elapsedMs + width * 1000) / 1000;
     }
     const last = points[points.length - 1];
     points.push({ x: end, y: last.y });
@@ -141,28 +142,24 @@
     const origin = Date.parse(analysis.timeOrigin || bins[0].at),
       key = direction === "send" ? "sentBytes" : "receivedBytes";
     let total = 0,
-      end = 0;
+      end = null;
     const points = [];
     for (const bin of bins) {
-      const x = (Date.parse(bin.at) - origin) / 1000;
-      if (!Number.isFinite(x)) continue;
-      if (x > end) points.push({ x: end, y: null });
+      const elapsedMs = Date.parse(bin.at) - origin;
+      if (!Number.isFinite(elapsedMs)) continue;
+      const x = elapsedMs / 1000;
       const entry =
         protocol === "*"
           ? bin
           : bin.protocols?.find((p) => p.protocol === protocol);
       const bytes = entry?.[key] ?? 0;
-      if (cumulative) {
-        points.push({ x, y: total / 1024 });
-        total += bytes;
-        points.push({ x: x + width, y: total / 1024 });
-      } else {
-        points.push(
-          { x, y: (bytes * 8) / width / 1000 },
-          { x: x + width, y: (bytes * 8) / width / 1000 },
-        );
-      }
-      end = x + width;
+      const start = { x, y: cumulative ? total / 1024 : (bytes * 8) / width / 1000 };
+      // A null point at the previous endpoint is lost when the batch
+      // groups equal timestamps. Mark the next measured interval instead.
+      if (end !== null && x > end) start.breakBefore = true;
+      end = (elapsedMs + width * 1000) / 1000;
+      if (cumulative) total += bytes;
+      points.push(start, { x: end, y: cumulative ? total / 1024 : start.y });
     }
     return points;
   }
@@ -422,7 +419,8 @@
     validateResponse(a, a?.result?.id);
     a = { ...a, timeOrigin: a.timeOrigin || a.result.startedAt };
     const m = a.metrics;
-    const source = `${a.result.name || a.result.id} · ${a.result.id} · ${timeLabel(a.asOf)}`;
+    const groupLabel = a.peerGroup == null ? "" : research.receiverGroupLabel({ group: a.peerGroup });
+    const source = `${groupLabel ? groupLabel + " · " : ""}${a.result.name || a.result.id} · ${a.result.id} · ${timeLabel(a.asOf)}`;
     const latencyNote = `${number(m.latencySamples)} eligible first receipts; mean ${number(metricValue(m, "averageLatencyMs"))} ms, P95 ${number(metricValue(m, "p95LatencyMs"))} ms. ${m.definition || "Unknown definition"}. Windows: ${(m.deliveryWindows || []).join(", ") || "N/A"}. ${m.measurementIncomplete ? "Incomplete evidence." : ""}`;
     const charts = [
       {
@@ -472,7 +470,7 @@
     ];
     for (const [id, field] of [["latency-cdf", "latencyCDF"], ["latency-distribution", "latencyHistogram"]]) {
       const chart = charts.find(chart => chart.id === id);
-      chart.series[0].name = "All Peers";
+      chart.series[0].name = groupLabel || "All Peers";
       for (const group of a.research?.receiverGroups || []) {
         const points = group[field] || [];
         chart.series.push({ name: research.receiverGroupLabel(group), points: field === "latencyCDF" && points.length ? [{ x: 0, y: 0 }, ...points.map(p => ({ x: p.x, y: p.y * 100 }))] : points });
@@ -522,7 +520,7 @@
     ]
       .filter(Boolean)
       .sort();
-    if (!groups.length) groups.push("");
+    if (!groups.length) groups.push(a.peerGroup ?? "");
     const byGroup = (read) =>
       groups
         .map((group) => ({
@@ -545,7 +543,7 @@
     const componentTimeline = Array.isArray(a.scoreTimeline)
       ? new Map(a.scoreTimeline.map(group => [group.group, group.points])) : null;
     const componentGroups = componentTimeline ? [...componentTimeline.keys()].filter(Boolean).sort() : groups;
-    if (!componentGroups.length) componentGroups.push("");
+    if (!componentGroups.length) componentGroups.push(a.peerGroup ?? "");
     let componentOrigin = Date.parse(a.timeOrigin || a.result.startedAt);
     if (componentTimeline && !finite(componentOrigin)) {
       componentOrigin = Infinity;
@@ -609,7 +607,7 @@
         panels: pair,
         series: [],
       });
-    return charts.map((chart) => research.formatChart({ ...chart, source, category: chart.category || chart.protocol || (chart.id === "p2p-throughput" ? "common" : "gossipsub") }));
+    return charts.map((chart) => research.formatChart({ ...chart, source, ...(groupLabel ? { peerGroup: a.peerGroup } : {}), category: chart.category || chart.protocol || (chart.id === "p2p-throughput" ? "common" : "gossipsub") }));
   }
 
   function validateResponse(data, id) {
@@ -755,11 +753,11 @@
             unknown: "#64748b",
             publisher: "#111827",
           }[n.source] || "#64748b";
-      svg += `<circle cx="${p.x}" cy="${p.y}" r="4" fill="${color}"><title>${escape(n.id)} · hop ${n.hop ?? "unknown"} · ${escape(n.source)}</title></circle>`;
+      svg += `<circle cx="${p.x}" cy="${p.y}" r="4" fill="${n.pathContext ? "white" : color}" stroke="${color}"><title>${escape(n.id)} · hop ${n.hop ?? "unknown"} · ${escape(n.source)}</title></circle>`;
       if (nodes.length <= 50)
         svg += `<text x="${p.x + 5}" y="${p.y - 5}" font-size="8">${escape(n.id.slice(0, 12))}</text>`;
     }
-    svg += `<text x="24" y="477" font-size="10">Estimated source: blue eager, orange lazy, gray unclassified. Black: publisher. Last column: unresolved hop.</text><text x="24" y="498" font-size="9">${escape(String(chart.source || "").slice(0, 108))}</text></g></svg>`;
+    svg += `<text x="24" y="477" font-size="10">Estimated source: blue eager, orange lazy, gray unclassified. Black: publisher. ${chart.peerGroup == null ? "Last column: unresolved hop." : "Hollow: external path."}</text><text x="24" y="498" font-size="9">${escape(String(chart.source || "").slice(0, 108))}</text></g></svg>`;
     return svg;
   }
   function imageZIPFilename(name, id) {
@@ -875,6 +873,65 @@
     const expandedGroups = new Set();
     const searchInput = $("resultMetricSearch"), typeInput = $("resultMetricType"), sortInput = $("resultMetricSort");
     typeInput.innerHTML = '<option value="all">All Types</option>' + Object.entries(metricTypes).map(([id, title]) => `<option value="${id}">${escape(title)}</option>`).join("");
+    const peerInput = $("resultPeerGroup");
+    let peerGroup = null, groupNames = [];
+    function configureGroups(data) {
+      const runs = currentBatch ? data.runs : [data];
+      groupNames = [...new Set(runs.flatMap(run => (run.groupSeries || []).map(g => g.group)))].sort();
+      if (!groupNames.includes(peerGroup)) peerGroup = null;
+      $("resultPeerScope").hidden = !groupNames.length;
+      peerInput.innerHTML = '<option value="">All Peers</option>' + groupNames.map(group =>
+        `<option value="g:${escape(group)}">${escape(research.receiverGroupLabel({ group }))}</option>`).join("");
+      peerInput.value = peerGroup == null ? "" : "g:" + peerGroup;
+    }
+    function savedCharts() {
+      const data = currentBatch ? batch.selectPeerGroup(displayedAnalysis, peerGroup)
+        : research.selectPeerGroup(displayedAnalysis, peerGroup);
+      if (!data) throw new Error("The selected peer group is missing from this analysis.");
+      const scope = peerGroup == null ? {} : { peerGroup };
+      const coverage = currentBatch ? `${data.runs.length}/${displayedAnalysis.runs.length} completed runs include this group. ` : "";
+      const runs = currentBatch ? data.runs : [data];
+      const incomplete = runs.filter(run => run.metrics?.measurementIncomplete).length;
+      const warning = !incomplete ? "" : runs.length === 1
+        ? "Incomplete evidence. " : `Incomplete evidence in ${incomplete} of ${runs.length} runs. `;
+      $("resultPeerCoverage").textContent = warning + (peerGroup == null
+        ? "View the full run or select one group. The analysis JSON includes all groups."
+        : coverage + "Publications use the sender. Delivery uses the receiver and keeps the full path. Traffic and scores use the reporting peer.");
+      if (currentBatch) {
+        showBatchSummary(data);
+        return {
+          charts: batch.build(data, buildCharts), id: currentID + "-batch-mean",
+          extra: {
+            name: data.name || currentID, summary: data.summary, batchId: currentID, aggregation: data.aggregation,
+            includedRunIds: data.runs.map(a => a.result.id), excluded: data.excluded, missingRuns: data.missingRuns,
+            reliability: data.reliability, absentRunIds: data.absentRunIds, ...scope,
+          },
+        };
+      }
+      return { charts: buildCharts(data), id: currentID, extra: { name: data.result.name || currentID, ...scope } };
+    }
+    peerInput.addEventListener("change", () => {
+      if (peerInput.disabled || !displayedAnalysis) return;
+      const group = peerInput.value.startsWith("g:") ? peerInput.value.slice(2) : null;
+      if (group != null && !groupNames.includes(group)) return;
+      peerGroup = group;
+      researchTools?.cancel();
+      try {
+        const { charts, id, extra } = savedCharts();
+        void renderTools(charts, id, extra, true);
+      } catch (error) {
+        clearImages();
+        imagesReady = false;
+        status(error.message, true);
+      }
+    });
+    function showBatchSummary(data) {
+      const summary = $("batchAnalysisSummary");
+      if (summary) {
+        summary.hidden = false;
+        summary.innerHTML = `<summary>Mean metrics and contributing run counts</summary>${batch.reliabilityMarkup(data, escape)}<p class="dialog-help">Equal run weight. Mean, between-run sample SD, and contributing runs (n). Missing evidence is excluded. P95 is the mean of each run's P95.</p><div class="table-wrap"><table><thead><tr><th>Metric</th><th>Mean</th><th>Sample SD</th><th>n / runs</th></tr></thead>${batch.summaryGroups(data.summary).map(group => `<tbody><tr class="metric-category-row"><th colspan="4" scope="rowgroup">${escape(research.categoryLabels[group.category])}</th></tr>${group.rows.map(([key, stat]) => `<tr><th scope="row">${escape(batch.label(key))}</th><td>${number(stat.average)}</td><td>${number(stat.deviation)}</td><td>${number(stat.count)} / ${data.runs.length}</td></tr>`).join("")}</tbody>`).join("")}</table></div>`;
+      }
+    }
     function resetMetricFilters() {
       searchInput.value = "";
       typeInput.value = "all";
@@ -911,6 +968,8 @@
         researchTools?.clearData?.();
         clearImages();
         displayedAnalysis = null;
+        peerGroup = null;
+        $("resultPeerScope").hidden = true;
         imagesReady = false;
       }
     }
@@ -965,11 +1024,11 @@
       imageList.innerHTML = sections || '<p class="result-metrics-empty">No matching metrics. Try another name or clear the filters.</p>';
       for (const details of imageList.querySelectorAll("details[open]")) updateImage(details);
     }
-    function showImageList(charts) {
+    function showImageList(charts, keepFilters = false) {
       imageGroups = groupCharts(charts);
       expandedGroups.clear();
       imageList.innerHTML = "";
-      resetMetricFilters();
+      if (!keepFilters) resetMetricFilters();
       const categories = new Set(charts.map(chart => chart.category || chart.protocol || "common"));
       if (!categories.has(selectedProtocol)) selectedProtocol = Object.keys(research.categoryLabels).find(category => categories.has(category)) || "common";
       protocolControls.hidden = categories.size < 2;
@@ -1003,10 +1062,20 @@
       renderMetricList();
       searchInput.focus();
     });
-    async function prepareImages(charts, id, view, requestRevision, extra) {
+    async function prepareImages(charts, id, view, requestRevision, extra, keepFilters = false) {
+      if (extra?.peerGroup != null) {
+        const group = extra.peerGroup, label = research.receiverGroupLabel({ group });
+        // Group names can contain path separators or spreadsheet formulas.
+        // Only a stable numeric position enters ZIP entry names.
+        id += "-group-" + (groupNames.indexOf(group) + 1);
+        extra = { ...extra, name: label + " · " + (extra.name || currentID) };
+        charts = charts.map(chart => ({
+          ...chart, peerGroup: group, source: chart.source?.startsWith(label + " · ") ? chart.source : label + " · " + (chart.source || currentID),
+        }));
+      }
       const bundle = [];
       charts = charts.map(research.formatChart);
-      showImageList(charts);
+      showImageList(charts, keepFilters);
       try {
         for (const [index, chart] of charts.entries()) {
           if (view.signal.aborted) throw new DOMException("Closed", "AbortError");
@@ -1026,7 +1095,7 @@
           if (files) bundle.push({ name: `${filename}.png`, data: bytes }, { name: `${filename}.csv`, data: csv });
         }
         if (files && bundle.length && $("downloadAllResultImages")) {
-          if (extra?.summary) bundle.push({ name: `${id}-summary.csv`, data: batch.summaryCSV(extra.summary) });
+          if (extra?.summary) bundle.push({ name: `${id}-summary.csv`, data: batch.summaryCSV(extra.summary, extra.peerGroup) });
           bundle.push({ name: `${id}-chart-definitions.json`, data: JSON.stringify({ charts, ...(extra || {}) }) });
           const link = $("downloadAllResultImages");
           link.href = blobURL(files.zip(bundle));
@@ -1042,7 +1111,7 @@
         throw error;
       }
     }
-    async function renderTools(charts, id, extra) {
+    async function renderTools(charts, id, extra, savedView = false) {
       revision++;
       controller?.abort();
       clearImages();
@@ -1054,7 +1123,8 @@
       controller = view;
       dialog.setAttribute("aria-busy", "true");
       try {
-        await prepareImages(charts, id, view, requestRevision, extra);
+        await prepareImages(charts, id, view, requestRevision, extra, savedView);
+        if (revision === requestRevision) imagesReady = savedView;
       } catch (e) {
         if (revision === requestRevision) status(e.message, true);
       } finally {
@@ -1071,6 +1141,7 @@
       status,
       onJob,
       getData: () => currentData,
+      getPeerGroup: () => peerGroup,
       escape,
     });
     function delay(signal) {
@@ -1132,6 +1203,7 @@
       const refreshButton = $("refreshResultImages");
       let postInFlight = false;
       refreshButton.disabled = true;
+      peerInput.disabled = true;
       $("resultImagesProgress").hidden = true;
       status(`${preserve ? "Showing saved analysis · " : ""}Checking analysis job…`);
       dialog.setAttribute("aria-busy", preserve ? "false" : "true");
@@ -1148,11 +1220,6 @@
         if (isBatch) {
           $("resultImagesName").textContent = `${data.name || id} · Batch mean`;
           $("resultImagesDate").textContent = `${batch.description(data)} · Computed ${timeLabel(data.asOf)}${suffix}`;
-          const summary = $("batchAnalysisSummary");
-          if (summary) {
-            summary.hidden = false;
-            summary.innerHTML = `<summary>Mean metrics and contributing run counts</summary>${batch.reliabilityMarkup(data, escape)}<p class="dialog-help">Equal run weight. Mean, between-run sample SD, and contributing runs (n). Missing evidence is excluded. P95 is the mean of each run's P95.</p><div class="table-wrap"><table><thead><tr><th>Metric</th><th>Mean</th><th>Sample SD</th><th>n / runs</th></tr></thead>${batch.summaryGroups(data.summary).map(group => `<tbody><tr class="metric-category-row"><th colspan="4" scope="rowgroup">${escape(research.categoryLabels[group.category])}</th></tr>${group.rows.map(([key, stat]) => `<tr><th scope="row">${escape(batch.label(key))}</th><td>${number(stat.average)}</td><td>${number(stat.deviation)}</td><td>${number(stat.count)} / ${data.runs.length}</td></tr>`).join("")}</tbody>`).join("")}</table></div>`;
-          }
         } else {
           $("resultImagesName").textContent = data.result.name || id;
           $("resultImagesDate").textContent = `${data.result.state} · Snapshot ${timeLabel(data.asOf)}${suffix}`;
@@ -1173,15 +1240,13 @@
         if (needsImages) {
           clearImages();
           displayedAnalysis = data;
+          configureGroups(data);
           imagesReady = false;
         }
         showMetadata(data, job, saved);
         if (needsImages) {
-          if (isBatch) {
-            await prepareImages(batch.build(data, buildCharts), `${id}-batch-mean`, view, requestRevision, { name: data.name || id, summary: data.summary, batchId: id, aggregation: data.aggregation, includedRunIds: data.runs.map(a => a.result.id), excluded: data.excluded, missingRuns: data.missingRuns, reliability: data.reliability });
-          } else {
-            await prepareImages(buildCharts(data), id, view, requestRevision, { name: data.result.name || id });
-          }
+          const { charts, id: exportID, extra } = savedCharts();
+          await prepareImages(charts, exportID, view, requestRevision, extra);
           if (revision !== requestRevision) return;
           imagesReady = true;
         }
@@ -1270,13 +1335,17 @@
         if (revision === requestRevision) {
           controller = null;
           refreshButton.disabled = false;
+          peerInput.disabled = false;
           $("resultImagesProgress").hidden = true;
           dialog.setAttribute("aria-busy", "false");
         }
       }
     }
     $("closeResultImages").addEventListener("click", () => dialog.close());
-    dialog.addEventListener("close", cancel);
+    dialog.addEventListener("close", () => {
+      // A queued close can arrive after another result has opened.
+      if (!dialog.open) cancel();
+    });
     $("retryResultImages").addEventListener("click", () => {
       void open(currentID, { retry: true, isBatch: currentBatch, savedOnly: currentSavedOnly });
     });

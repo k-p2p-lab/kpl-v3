@@ -202,18 +202,12 @@ func TestResultDeletionReleasesRunMetricsAndTiming(t *testing.T) {
 				break
 			}
 		}
-		server.state.metrics.initializedAgents.Range(func(key, _ any) bool {
-			if key.([2]string)[0] == run.ID {
-				t.Error("deleted run retained Agent metric initialization")
-			}
-			return true
-		})
-		server.state.metrics.initializedTopics.Range(func(key, _ any) bool {
-			if key.([3]string)[0] == run.ID {
-				t.Error("deleted run retained topic metric initialization")
-			}
-			return true
-		})
+		server.state.metrics.lifecycleMu.Lock()
+		_, initialized := server.state.metrics.counterRuns[run.ID]
+		server.state.metrics.lifecycleMu.Unlock()
+		if initialized {
+			t.Error("deleted run retained counter initialization")
+		}
 		requireMetricValue(t, gatherTestMetrics(t, server.state), "kpl_events_total", map[string]string{"run_id": keeper.RunID, "agent_id": agent.ID, "event_type": "publish", "topic": "topic"}, 1)
 	}
 	checkCounters()

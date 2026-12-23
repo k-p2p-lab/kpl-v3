@@ -43,6 +43,7 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) serve(ctx context.Context, listener net.Listener) error {
+	defer s.client.CloseIdleConnections()
 	s.cancelMu.Lock()
 	s.serveDone = ctx.Done()
 	s.cancelMu.Unlock()
@@ -564,12 +565,7 @@ func (s *Server) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	s.state.mu.RUnlock()
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Subscribed != result[j].Subscribed {
-			return result[i].Subscribed
-		}
-		return result[i].NodeID < result[j].NodeID
-	})
+	sort.Slice(result, func(i, j int) bool { return result[i].NodeID < result[j].NodeID })
 	writeJSON(w, http.StatusOK, result)
 }
 

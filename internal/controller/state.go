@@ -729,22 +729,50 @@ func (s *state) inventoryForTopologyLocked(dashboard, includeTopology bool) mode
 		if !includeTopology {
 			result.Nodes, result.Edges = []model.Node{}, []model.Edge{}
 		}
+		type groupKey struct{ run, group string }
+		groups := make(map[groupKey]*model.PeerGroupPopulation)
 		for node := range s.activeNodesLocked() {
-			if node.State != model.NodeStopping && !s.agents[node.AgentID].Disabled {
-				result.Topology.Total++
-				switch node.State {
-				case model.NodeReady:
-					result.Topology.Ready++
-				case model.NodeStarting:
-					result.Topology.Starting++
-				default:
-					result.Topology.Other++
-				}
-				if includeTopology {
-					result.Nodes = append(result.Nodes, node)
-				}
+			if node.State == model.NodeStopping || s.agents[node.AgentID].Disabled {
+				continue
+			}
+			key := groupKey{node.RunID, node.Group}
+			pop := groups[key]
+			if pop == nil {
+				pop = &model.PeerGroupPopulation{RunID: node.RunID, Group: node.Group}
+				groups[key] = pop
+			}
+			pop.Total++
+			switch node.State {
+			case model.NodeReady:
+				pop.Ready++
+			case model.NodeStarting:
+				pop.Starting++
+			default:
+				pop.Other++
+			}
+			if includeTopology {
+				result.Nodes = append(result.Nodes, node)
 			}
 		}
+		// Retain the population when the browser opts out of the graph.
+		// Nodes without a Run still contribute to the cluster totals.
+		topology := result.Topology
+		for _, pop := range groups {
+			topology.Total += pop.Total
+			topology.Ready += pop.Ready
+			topology.Starting += pop.Starting
+			topology.Other += pop.Other
+			if pop.RunID != "" {
+				topology.PeerGroups = append(topology.PeerGroups, *pop)
+			}
+		}
+		sort.Slice(topology.PeerGroups, func(i, j int) bool {
+			a, b := topology.PeerGroups[i], topology.PeerGroups[j]
+			if a.RunID != b.RunID {
+				return a.RunID < b.RunID
+			}
+			return a.Group < b.Group
+		})
 	} else {
 		for _, node := range s.nodes {
 			result.Nodes = append(result.Nodes, node)
@@ -842,15 +870,12 @@ func (s *state) snapshotForTopologyView(dashboard, includeTopology bool) model.S
 	s.mu.RUnlock()
 	if accumulator != nil {
 		result.Metrics = accumulator.liveSummary(runID, result.GeneratedAt)
-		if result.Metrics.Bandwidth != nil {
-			bandwidth := *result.Metrics.Bandwidth
-			accumulator.dataMu.RLock()
-			bandwidth.CurrentRates = accumulator.bandwidth.currentRates(result.GeneratedAt)
-			accumulator.dataMu.RUnlock()
-			result.Metrics.Bandwidth = &bandwidth
-		}
 	} else if hasSummary {
 		result.Metrics = summary.Metrics
+		// A stalled worker must not leave its last rate live indefinitely.
+		if result.GeneratedAt.Sub(summary.At) > bandwidthSampleMaxAge {
+			result.Metrics = bandwidthTotals(result.Metrics)
+		}
 	} else {
 		result.Metrics.RunID = runID
 	}
@@ -858,26 +883,6 @@ func (s *state) snapshotForTopologyView(dashboard, includeTopology bool) model.S
 		result.Edges = networkEdgesAt(topologyNodes, agents, result.GeneratedAt)
 	}
 	return result
-}
-
-func numberField(fields map[string]any, key string) int {
-	value, ok := fields[key]
-	if !ok {
-		return 0
-	}
-	switch number := value.(type) {
-	case int:
-		return number
-	case int64:
-		return int(number)
-	case float64:
-		return int(number)
-	case json.Number:
-		parsed, _ := number.Int64()
-		return int(parsed)
-	default:
-		return 0
-	}
 }
 
 func (s *state) subscribe() (<-chan struct{}, func()) {

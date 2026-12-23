@@ -3,7 +3,6 @@ package peer
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -14,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/k-p2p-lab/kpl-v3/internal/model"
 	corehost "github.com/libp2p/go-libp2p/core/host"
 	corepeer "github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
@@ -186,7 +184,7 @@ func TestTopologyConnectOppositeDialsDesynchronizeRetries(t *testing.T) {
 	})
 }
 
-func TestTopologyPrepareRecoversInitialDialBackoffWithoutFreezing(t *testing.T) {
+func TestTopologyPrepareRespectsTransportBackoff(t *testing.T) {
 	s := newTopologyTestServer(t, "target")
 	neighbor := newTopologyTestServer(t, "neighbor")
 	unrelated := newTopologyTestServer(t, "unrelated")
@@ -199,31 +197,21 @@ func TestTopologyPrepareRecoversInitialDialBackoffWithoutFreezing(t *testing.T) 
 	originalHost := s.host
 	var calls atomic.Int32
 	s.host = &topologyConnectHookHost{Host: originalHost, connect: func(ctx context.Context, info corepeer.AddrInfo) error {
-		attempt := calls.Add(1)
-		err := originalHost.Connect(ctx, info)
-		if attempt == 1 && !errors.Is(err, swarm.ErrDialBackoff) {
-			t.Errorf("first attempt did not encounter the existing dial backoff: %v", err)
-		}
-		return err
+		calls.Add(1)
+		return originalHost.Connect(ctx, info)
 	}}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 700*time.Millisecond)
 	defer cancel()
 	request := topologyTestRequest(s, "prepare", neighbor)
 	w := topologyTestHTTP(t, ctx, s, request)
-	var response model.TopologyResponse
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Validate(request, s.config.Node.ID, s.host.ID().String()) != nil {
-		t.Fatalf("prepare did not recover from existing backoff: %d %s", w.Code, w.Body)
+	if w.Code != http.StatusGatewayTimeout || calls.Load() == 0 || s.meshFrozen.Load() {
+		t.Fatalf("prepare bypassed existing backoff: status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("prepare needed %d connection attempts, want two", calls.Load())
-	}
-	snapshot, err := s.pubsub.MeshFreezeSnapshot(ctx)
-	if err != nil || snapshot.Frozen || response.Frozen || s.meshFrozen.Load() {
-		t.Fatalf("prepare froze the mesh: snapshot=%+v response=%+v error=%v", snapshot, response, err)
-	}
-	for _, address := range unrelated.host.Addrs() {
-		if !network.Backoff().Backoff(unrelated.host.ID(), address) {
-			t.Fatal("topology preparation cleared an unrelated peer's backoff")
+	for _, target := range []*Server{neighbor, unrelated} {
+		for _, address := range target.host.Addrs() {
+			if !network.Backoff().Backoff(target.host.ID(), address) {
+				t.Fatalf("preparation cleared backoff for %s", target.host.ID())
+			}
 		}
 	}
 }
@@ -298,7 +286,7 @@ func TestTopologyConnectKeepsTransportFailureAndDeadline(t *testing.T) {
 	}
 }
 
-func TestTopologyConnectDoesNotClearBackoffAfterFreshDialFails(t *testing.T) {
+func TestTopologyConnectPreservesExistingAndSubsequentBackoff(t *testing.T) {
 	s, neighbor := newTopologyTestServer(t, "target"), newTopologyTestServer(t, "neighbor")
 	info := corepeer.AddrInfo{ID: neighbor.host.ID(), Addrs: neighbor.host.Addrs()}
 	network := s.host.Network().(*swarm.Swarm)
@@ -311,8 +299,8 @@ func TestTopologyConnectDoesNotClearBackoffAfterFreshDialFails(t *testing.T) {
 		case 1:
 			return swarm.ErrDialBackoff
 		case 2:
-			if network.Backoff().Backoff(info.ID, info.Addrs[0]) {
-				t.Error("the initial backoff was not cleared before the fresh attempt")
+			if !network.Backoff().Backoff(info.ID, info.Addrs[0]) {
+				t.Error("the initial backoff was cleared during preparation")
 			}
 			network.Backoff().AddBackoff(info.ID, info.Addrs[0])
 			return &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
@@ -439,7 +427,7 @@ func TestTopologyConnectDoesNotRetryPermanentDialErrors(t *testing.T) {
 	}
 }
 
-func TestTopologyPrepareRetriesSamePlanAfterConnectionLoss(t *testing.T) {
+func TestTopologyPrepareRepeatsFailedResultWithoutRestarting(t *testing.T) {
 	s, neighbor := newTopologyTestServer(t, "target"), newTopologyTestServer(t, "neighbor")
 	originalHost := s.host
 	var calls atomic.Int32
@@ -461,7 +449,12 @@ func TestTopologyPrepareRetriesSamePlanAfterConnectionLoss(t *testing.T) {
 	retryCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 	defer stop()
 	w = topologyTestHTTP(t, retryCtx, s, request)
+	if w.Code != http.StatusGatewayTimeout || calls.Load() != 1 || s.meshFrozen.Load() {
+		t.Fatalf("duplicate command restarted failed preparation: status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body)
+	}
+	request.TopologyID = "new-plan"
+	w = topologyTestHTTP(t, retryCtx, s, request)
 	if w.Code != http.StatusOK || calls.Load() != 2 || s.meshFrozen.Load() {
-		t.Fatalf("same-plan retry failed to recover connection: status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body)
+		t.Fatalf("new plan did not run: status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body)
 	}
 }

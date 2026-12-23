@@ -34,7 +34,7 @@ func TestBandwidthLiveRatesUseSourceIntervalsAndExcludeStaleSessions(t *testing.
 		event.Timestamp = spec.at
 		a.observe(event)
 	}
-	got := a.bandwidth.currentRates(now)
+	got := a.liveSummary("run", now).Bandwidth.CurrentRates
 	if !got.Available || got.SentBitsPerSecond != 640 || got.ReceivedBitsPerSecond != 400 || got.ReportingSessions != 2 || got.StaleSessions != 2 {
 		t.Fatalf("wrong live rate: %+v", got)
 	}
@@ -64,13 +64,13 @@ func TestBandwidthLiveAvailabilityDistinguishesMissingStaleAndZero(t *testing.T)
 			event := bandwidthEvent("s", 1, 5, 0, 0, tc.final)
 			event.Timestamp = now.Add(-tc.age)
 			a.observe(event)
-			got := a.bandwidth.currentRates(now)
+			got := a.liveSummary("run", now).Bandwidth.CurrentRates
 			if got.Available != tc.available || got.ReportingSessions != tc.reporting || got.StaleSessions != tc.stale || got.SentBitsPerSecond != 0 || got.ReceivedBitsPerSecond != 0 {
 				t.Fatalf("availability: %+v", got)
 			}
 		})
 	}
-	if got := newRunMetricAccumulator().bandwidth.currentRates(now); got.Available {
+	if got := newRunMetricAccumulator().liveSummary("run", now).Bandwidth; got != nil {
 		t.Fatal("missing samples fabricated measured zero")
 	}
 }

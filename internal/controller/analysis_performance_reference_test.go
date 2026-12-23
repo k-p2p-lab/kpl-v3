@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -9,7 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
+
+	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
 // The v9 baseline predates binary child transport and parallel projection:
@@ -18,7 +22,7 @@ import (
 // This fixture uses matching clocks. The v11 reference is the original v10
 // artifact with only the analysisVersion field changed.
 func TestAnalysisPerformancePreservesVersion11Reference(t *testing.T) {
-	const referenceVersion = 11
+	const referenceVersion = 12
 	const referenceSHA256 = "3d0cc243ea3c85e849aae2a05b3a2998ce08fe12b6cf4f8c648e6591ce85bea3"
 	if currentAnalysisVersion != referenceVersion {
 		t.Fatalf("analysis definition changed to v%d; evaluate and replace the v%d scientific reference", currentAnalysisVersion, referenceVersion)
@@ -51,6 +55,40 @@ func TestAnalysisPerformancePreservesVersion11Reference(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Every peer in this fixture belongs to the same group. Its
+			// measurements must match the Run. Remove only the added fields
+			// before checking the original v11 bytes, including numeric text.
+			var summary struct {
+				AnalysisVersion int
+				Metrics         model.Metrics
+				GroupSeries     []analysisGroupSeries
+				Timeline        []analysisBin
+				Research        struct{ Controls []researchControlBin }
+			}
+			if err := json.Unmarshal(data, &summary); err != nil {
+				t.Fatal(err)
+			}
+			if summary.AnalysisVersion != referenceVersion || len(summary.GroupSeries) != 1 || summary.GroupSeries[0].Group != "worker" ||
+				!reflect.DeepEqual(summary.GroupSeries[0].Timeline, summary.Timeline) ||
+				!reflect.DeepEqual(summary.GroupSeries[0].Controls, summary.Research.Controls) {
+				t.Fatal("single-group series differ from the original Run")
+			}
+			series, err := json.Marshal(summary.GroupSeries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = bytes.Replace(data, append(append([]byte(`"groupSeries":`), series...), ','), nil, 1)
+			data = bytes.Replace(data, []byte(`"analysisVersion":12`), []byte(`"analysisVersion":11`), 1)
+			groups := summary.Metrics.PeerGroups
+			summary.Metrics.PeerGroups = nil
+			if len(groups) != 1 || groups[0].Group != "worker" || !reflect.DeepEqual(groups[0].Metrics, summary.Metrics) {
+				t.Fatalf("single group differs from Run: groups=%+v run=%+v", groups, summary.Metrics)
+			}
+			addition, err := json.Marshal(groups)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = bytes.Replace(data, append([]byte(`,"peerGroups":`), addition...), nil, 1)
 			actual := fmt.Sprintf("%x", sha256.Sum256(data))
 			if actual != referenceSHA256 {
 				path := filepath.Join(t.TempDir(), "actual-analysis-v11.json")
@@ -69,7 +107,7 @@ func TestAnalysisPerformancePreservesVersion11Reference(t *testing.T) {
 // seven ULP in this fixture; every other JSON value and order was compared.
 // The v11 clock check leaves this complete v10 research artifact unchanged.
 func TestResearchPerformancePreservesVersion11Reference(t *testing.T) {
-	const referenceVersion = 11
+	const referenceVersion = 12
 	const referenceSHA256 = "0c99dc848609b1bcf4208d385a5775d6eba798eb20cb3b2274b70c2cecf6bba6"
 	if currentAnalysisVersion != referenceVersion {
 		t.Fatalf("analysis definition changed to v%d; evaluate and replace the v%d scientific reference", currentAnalysisVersion, referenceVersion)

@@ -30,11 +30,6 @@ func (s *state) historyVisibility() func(string) (bool, error) {
 	}
 }
 
-func (s *state) historicalMetricCounts(hotIDs map[string]bool, visit func(nodeMetricLabels, int) error) error {
-	_, err := s.historicalMetricCountsSnapshot(hotIDs, visit)
-	return err
-}
-
 func (s *state) historicalMetricCountsSnapshot(hotIDs map[string]bool, visit func(nodeMetricLabels, int) error) (terminalHistoryMetricRevision, error) {
 	if s.terminalHistory == nil {
 		return terminalHistoryMetricRevision{}, nil

@@ -12,8 +12,7 @@ import (
 	routingdiscovery "github.com/libp2p/go-libp2p/p2p/discovery/routing"
 )
 
-// With no explicit block, KPL keeps its existing budgeted Controller discovery.
-// An explicit block selects libp2p's discovery pipeline, or disables discovery.
+// Only an explicit discovery provider may supplement bootstrap connections.
 func (s *Server) gossipDiscoveryOptions() ([]pubsub.Option, error) {
 	config := s.config.NodeConfig.GossipSub.Discovery
 	if config == nil || config.Mode == "none" {
@@ -77,10 +76,8 @@ func (d controllerPubSubDiscovery) FindPeers(ctx context.Context, ns string, opt
 	if err := options.Apply(opts...); err != nil {
 		return nil, err
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, discoveryRequestLimit)
-	defer cancel()
 	topic := strings.TrimPrefix(ns, "floodsub:")
-	nodes, err := d.server.fetchDiscoveryPeers(requestCtx, topic)
+	nodes, err := d.server.fetchDiscoveryPeers(ctx, topic)
 	if err != nil {
 		return nil, err
 	}
@@ -88,15 +85,14 @@ func (d controllerPubSubDiscovery) FindPeers(ctx context.Context, ns string, opt
 	if limit <= 0 {
 		limit = len(nodes)
 	}
-	nodes = selectDiscoveryPeers(d.server.config.Node.ID, topic, nodes, limit)
-	result := make(chan corepeer.AddrInfo, len(nodes))
-	for _, node := range nodes {
+	peers := selectDiscoveryPeers(d.server.config.Node.ID, topic, nodes, limit)
+	result := make(chan corepeer.AddrInfo, len(peers))
+	for _, info := range peers {
 		if err := ctx.Err(); err != nil {
 			close(result)
 			return nil, err
 		}
-		info, err := addrInfo(node)
-		if err == nil && info.ID != d.server.host.ID() {
+		if info.ID != d.server.host.ID() {
 			result <- info
 		}
 	}

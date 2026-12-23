@@ -58,11 +58,13 @@ type propagationHistogram struct {
 // Immutable histograms share the summary's revision/deadline cache. Scraping
 // settled experiments must not replay every historical delivery into buckets.
 // New events (including late gap fills) still invalidate the exact summary.
-func (a *runMetricAccumulator) livePrometheusSummary(runID string, now time.Time) (model.Metrics, map[propagationSeriesKey]*propagationHistogram) {
+func (a *runMetricAccumulator) livePrometheusSummary(runID string, now time.Time) (model.Metrics, map[propagationSeriesKey]*propagationHistogram, time.Time) {
 	a.summaryMu.Lock()
 	defer a.summaryMu.Unlock()
+	a.dataMu.RLock()
+	defer a.dataMu.RUnlock()
 	result := a.liveSummaryLocked(runID, now)
-	return result, a.cachedHistograms
+	return result, a.cachedHistograms, a.cachedDeadline
 }
 
 func propagationHistograms(samples []propagationSample) map[propagationSeriesKey]*propagationHistogram {
@@ -122,7 +124,7 @@ func (c *runMetricsCollector) Collect(ch chan<- prometheus.Metric) {
 		if runID == "" {
 			continue
 		}
-		result, cached := accumulator.livePrometheusSummary(runID, asOf)
+		result, cached, _ := accumulator.livePrometheusSummary(runID, asOf)
 		definitions[runID] = result.Definition
 		metrics = append(metrics, result)
 		for key, histogram := range cached {

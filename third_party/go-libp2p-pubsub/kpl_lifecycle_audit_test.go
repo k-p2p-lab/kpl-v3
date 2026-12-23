@@ -175,36 +175,67 @@ func TestKPLLifecycleStreamOpenDoesNotRedialClosedPeer(t *testing.T) {
 	}
 }
 
-func TestKPLLifecycleStreamOpeningKeepsConcurrentReconnect(t *testing.T) {
+func TestKPLLifecycleStreamFailureDoesNotRequeueOverlap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ps, local, remote := kplClosedStreamAttempt(t, ctx)
+	hosts := getDefaultHosts(t, 2)
+	local := &kplStreamGateHost{
+		Host: hosts[0], entered: make(chan struct{}), release: make(chan struct{}),
+		result: make(chan error, 2), report: make(chan struct{}),
+	}
+	// Start PubSub with one existing transport. The other host has no
+	// PubSub handler, so the first stream negotiation must fail.
+	remote := hosts[1]
 	connect(t, remote, local)
-	// Process the new identification while the previous stream's error
-	// is still on its way to the event loop.
-	applied := make(chan struct{})
+	ps := getPubsub(ctx, local)
+	close(local.release)
+	select {
+	case err := <-local.result:
+		if err == nil {
+			t.Fatal("unexpected stream to a host without PubSub")
+		}
+	case <-ctx.Done():
+		t.Fatal("initial stream did not finish")
+	}
+	// Deliver a second notification while the failed result is still in
+	// flight. Handling it must not arrange another attempt on failure.
 	select {
 	case ps.eval <- func() {
 		ps.notifyNewPeer(remote.ID())
 		ps.handlePendingPeers()
-		close(applied)
+		close(local.report)
 	}:
 	case <-ctx.Done():
-		t.Fatal("PubSub did not process reconnect")
+		t.Fatal("PubSub did not handle the overlapping notification")
 	}
+	for len(ps.ListPeers("")) > 0 {
+		select {
+		case <-time.After(time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal("failed stream did not release its queue")
+		}
+	}
+	// Drain pending notifications in the event loop. An extra attempt is
+	// either still in the peer map or has already reported its result.
+	pending := make(chan bool, 1)
 	select {
-	case <-applied:
+	case ps.eval <- func() {
+		ps.handlePendingPeers()
+		pending <- ps.peers[remote.ID()] != nil
+	}:
 	case <-ctx.Done():
-		t.Fatal("identification did not finish")
+		t.Fatal("could not inspect pending stream attempts")
 	}
-	close(local.report)
+	if <-pending {
+		t.Fatal("failed stream requeued the peer")
+	}
 	select {
 	case err := <-local.result:
-		if err != nil {
-			t.Fatalf("stream failed after reconnect: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("failed stream discarded a concurrent reconnect")
+		t.Fatalf("repeated negotiation on the same transport: %v", err)
+	default:
+	}
+	if local.Network().Connectedness(remote.ID()) != network.Connected {
+		t.Fatal("PubSub changed the underlying connection")
 	}
 }
 
@@ -741,52 +772,6 @@ func TestKPLFailedInitializationPreservesCallerRouterAndHost(t *testing.T) {
 				t.Fatalf("address book closed %d times, want once after successful attachment", got)
 			}
 		})
-	}
-}
-
-func TestKPLDirectConnectHeadStart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	gs := &GossipSubRouter{
-		p: &PubSub{ctx: ctx, host: kplDirectIDHost{}}, params: GossipSubParams{DirectConnectTicks: 1},
-		direct:  map[peer.ID]struct{}{"aa": {}, "bb": {}, "cc": {}},
-		connect: make(chan connectInfo, 3),
-	}
-	for _, enqueue := range []func(){gs.initialDirectConnect, gs.directConnect} {
-		before := time.Now()
-		enqueue()
-		if len(gs.connect) != 3 {
-			t.Fatalf("queued %d direct peers", len(gs.connect))
-		}
-		first := <-gs.connect
-		if first.p != "cc" {
-			t.Fatalf("queued a waiting direct peer before the one we should dial first: %s", first.p)
-		}
-		deadline := first.directAfter
-		if deadline.Before(before.Add(directConnectHeadStart)) {
-			t.Fatal("missing initial head start")
-		}
-		for range 2 {
-			if (<-gs.connect).directAfter != deadline {
-				t.Fatal("direct peers do not share the batch deadline")
-			}
-		}
-	}
-	ci := connectInfo{p: "bb", directAfter: time.Now().Add(time.Hour)}
-	if err := ci.waitForDirectPeer(ctx, "aa"); err != nil {
-		t.Fatalf("lower ID should dial immediately: %v", err)
-	}
-	if err := (connectInfo{p: "bb"}).waitForDirectPeer(ctx, "cc"); err != nil {
-		t.Fatalf("peer exchange should bypass the wait: %v", err)
-	}
-	wait, stop := context.WithTimeout(ctx, 10*time.Millisecond)
-	defer stop()
-	if err := ci.waitForDirectPeer(wait, "cc"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("higher ID did not observe cancellation while waiting: %v", err)
-	}
-	ci.directAfter = time.Now().Add(5 * time.Millisecond)
-	if err := ci.waitForDirectPeer(ctx, "cc"); err != nil || time.Now().Before(ci.directAfter) {
-		t.Fatalf("higher ID did not wait for the batch deadline: %v", err)
 	}
 }
 

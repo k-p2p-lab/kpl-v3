@@ -47,6 +47,23 @@ test("the p filter applies to comparison axes, default baseline and distribution
   assert.throws(() => C.buildCharts([excluded, included], { p: 0 }), /p=0/);
 });
 
+test("comparison CSV exports contributing runs including measured zero for a selected peer group", () => {
+  const samples = [1, 0, null].map((average, i) => {
+    const full = analysis("case-" + i, { reachability: 0.9 });
+    full.groupSeries = [{ group: "far" }];
+    full.research.receiverGroups = [{ group: "far", summary: { reachability: { average } } }];
+    return { series: "Trial", case: "line", analysis: R.selectPeerGroup(full, "far") };
+  });
+  const charts = C.buildCharts(samples, { metric: "reachability" });
+  for (const id of ["repeat-reachability", "custom-scatter"]) {
+    const chart = charts.find(c => c.id === id);
+    const [header, row] = F.csvRows(F.chartCSV({ ...chart, peerGroup: "far" }));
+    assert.equal(row[header.indexOf("peer_group")], "Group: far");
+    assert.equal(row[header.indexOf("y")], "0.5");
+    assert.equal(row[header.indexOf("n")], "2", id);
+  }
+});
+
 test("empty repeated-run distributions do not halve observed probabilities or fitted densities", () => {
   const measured = entry("S", "4-8-12", {});
   const missing = entry("S", "4-8-12", {});
@@ -63,6 +80,8 @@ test("empty repeated-run distributions do not halve observed probabilities or fi
   }
   const fit = charts.find(c => c.id === "degree-observed-fit-prediction-0");
   assert.equal(fit.series[0].points[0].y, 1);
+  assert.equal(fit.series[0].points[0].n, 1);
+  assert.equal(fit.series[1].points[0].n, 1);
   assert.equal(fit.series[1].points[0].y, 0.8);
 });
 
@@ -83,7 +102,41 @@ test("zero eligible receipts contribute to a repeated-run CDF, absent population
   for (const key of ["propagationCDF", "duplicateCDF"]) {
     const points = charts.find(c => c.id === `overlay-${key}-raw`).series[0].points;
     assert.equal(points.at(-1).y, 0.5, key);
+    assert.equal(points.at(-1).n, 2, key);
+    assert.equal(charts.find(c => c.id === `overlay-${key}-peak`).series[0].points.at(-1).n, 2, key);
   }
+});
+
+test("zero first receivers contribute zero counts while missing time or hop evidence stays unavailable", () => {
+  const a = analysis("partition", { reachability: 0 });
+  a.research.eligiblePopulation = 2;
+  for (const [nodes, expected] of [[[], [{ x: 0, y: 0 }]], [[{ id: "seen" }], []]]) {
+    a.research.messages = [{ nodes }];
+    const charts = R.buildCharts(a, I);
+    for (const id of ["time", "hop", "time-increments", "hop-increments"]) {
+      const chart = charts.find(c => c.id === "mean-receivers-" + id);
+      assert.deepEqual(chart.series[0].points, expected, id);
+    }
+    assert.deepEqual(charts.find(c => c.id === "research-hopPDF").series[0].points, []);
+  }
+});
+
+test("publisher returns leave a measured zero on single and repeated duplicate curves", () => {
+  const echo = entry("S", "case", { drc: 0 });
+  const normal = entry("S", "case", { drc: 2 });
+  const untimed = entry("S", "case", { drc: 1 });
+  for (const item of [echo, normal, untimed]) {
+    item.analysis.metrics.duplicates = 2;
+    item.analysis.research.eligiblePopulation = 2;
+  }
+  normal.analysis.research.duplicateCDF = [{ x: 1, y: 1 }];
+  const curve = a => R.buildCharts(a, I).find(c => c.id === "research-duplicateCDF").series[0].points;
+  assert.deepEqual(curve(echo.analysis), [{ x: 0, y: 0 }]);
+  assert.deepEqual(curve(untimed.analysis), []);
+  const charts = C.buildCharts([echo, normal, untimed]);
+  const repeated = charts.find(c => c.id === "overlay-duplicateCDF-raw").series[0].points;
+  assert.equal(repeated.at(-1).n, 2);
+  assert.equal(repeated.at(-1).y, 0.5);
 });
 
 test("fitted densities interpolate within each run's sampled degree range", () => {
@@ -93,6 +146,7 @@ test("fitted densities interpolate within each run's sampled degree range", () =
   const chart = C.buildCharts(inputs).find(c => c.id === "degree-observed-fit-prediction-0");
   const points = chart.series[1].points;
   assert.deepEqual(points.map(p => p.x), [0, 1, 2, 3]);
+  assert.deepEqual(points.map(p => p.n), [1, 2, 2, 1]);
   [0.2, 0.35, 0.4, 0.1].forEach((expected, i) => close(points[i].y, expected));
 });
 
@@ -521,7 +575,8 @@ test("origin plots and CSV retain unknown estimates and per-link evidence", () =
   assert.match(chart.note, /Message IDs are matched/);
   const tree = R.messageCharts(a, 0).find((c) => c.tree);
   const csv = F.chartCSV(tree);
-  assert.match(csv, /estimated_link_source/);
+  assert.match(csv, /^"node_id","parent","time_s","hop","estimated_path_source","estimated_link_source","evidence"\r\n/);
+  assert.equal(csv.trimEnd().split("\r\n").length, 1 + tree.tree.nodes.length);
   assert.match(csv, /push and pull evidence conflict/);
 });
 
@@ -617,4 +672,25 @@ test("metric title case preserves protocol names, acronyms and measurement units
   assert.equal(R.metricTitle("PageRank and FRT (s) · run mean"), "PageRank and FRT (s) · Run Mean");
   assert.equal(R.labels.node_count, "Node Count");
   assert.equal(R.labels.send_ihave, "Sent IHAVE RPCs");
+});
+
+test("local publication stays selectable and does not dilute remote metrics", () => {
+  const a = analysis("mixed", { lazy_count: 2, logical_recv_iwant: 4 });
+  const local = { id: "private", topic: "topic", localPublication: true, nodes: [], metrics: {} };
+  Object.assign(a.research, { messageCount: 3, localPublications: 1, messages: [
+    local, { nodes: [{ id: "receiver", seconds: 1, hop: 1 }] }, { nodes: [] },
+  ] });
+  const points = id => R.buildCharts(a, I).find(c => c.id === id).series[0].points;
+  for (const kind of ["time", "hop"]) {
+    assert.equal(points("mean-receivers-" + kind).at(-1).y, 0.5);
+  }
+  assert.match(R.messageCharts(a, 0)[0].source, /Local only/);
+  const group = { runs: [a] };
+  assert.equal(C.lazyMetrics(group, group).per_iwant, 1);
+  a.research.messages = [];
+  assert.equal(C.lazyMetrics(group, group).per_iwant, 1);
+  a.research.messageCount = 1;
+  a.research.messages = [local];
+  assert.deepEqual(points("mean-receivers-time"), []);
+  assert.deepEqual(points("origin-estimates"), []);
 });

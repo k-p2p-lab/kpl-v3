@@ -70,6 +70,7 @@ func (node researchMembershipNode) receivedDuring(receipts []time.Time) bool {
 }
 
 type researchMessageProjection struct {
+	groupDuplicates    map[string]map[float64]float64
 	item               researchMessage
 	population         map[string]bool
 	eligibleDuplicates []analysisPoint
@@ -85,6 +86,14 @@ func (a *researchAccumulator) projectMessage(ctx context.Context, key messageMet
 		return researchMessageProjection{orphanReceipts: len(message.deliveries)}, nil
 	}
 	item := researchMessage{ID: key.id, Topic: key.topic, Publisher: message.publisher, At: message.publishedAt, Metrics: map[string]analysisStatistic{}, Population: []string{}, Nodes: []researchNode{}, DuplicateTimeline: []analysisPoint{}}
+	pub := a.publications[key]
+	// Keep local messages in the original order for inspection. They have
+	// no remote recipients, even when the topic has active subscribers.
+	if pub.local {
+		item.LocalPublication = true
+		item.PopulationBasis = "local publication"
+		return researchMessageProjection{item: item, published: true}, nil
+	}
 	nodeKeys := make([]string, 0, len(message.deliveries))
 	for id := range message.deliveries {
 		if id != message.publisher {
@@ -105,7 +114,6 @@ func (a *researchAccumulator) projectMessage(ctx context.Context, key messageMet
 		if delivery.latencyAvailable && delivery.latencyMS >= 0 {
 			seconds = delivery.latencyMS / 1000
 		} else if detail := delivery.research; detail != nil {
-			pub := a.publications[key]
 			if !pub.at.IsZero() && !delivery.timestamp.IsZero() && pub.comparableClock(detail.clock, delivery.agentID) {
 				seconds = delivery.timestamp.Sub(pub.at).Seconds()
 			}
@@ -219,7 +227,14 @@ func (a *researchAccumulator) projectMessage(ctx context.Context, key messageMet
 		}
 	}
 	denominator := float64(len(population))
-	duplicates := float64(sumDuplicateCounts(message.duplicates))
+	// A returning anonymous raw message can lack a localDelivery flag.
+	// Match the publisher after collecting all events, even for late publishes.
+	duplicates := 0.0
+	for node, count := range message.duplicates {
+		if node != message.publisher {
+			duplicates += float64(count)
+		}
+	}
 	item.Metrics["frt"], item.Metrics["eager_frt"] = analysisStats(latencies), analysisStats(earlyLatencies)
 	item.Metrics["drc"] = scalarStat(numberPointer(duplicates))
 	item.Metrics["eager_count"], item.Metrics["lazy_count"] = scalarStat(numberPointer(float64(eager))), scalarStat(numberPointer(float64(lazy)))
@@ -232,13 +247,27 @@ func (a *researchAccumulator) projectMessage(ctx context.Context, key messageMet
 	if nodes := nodeCount; nodes != nil && *nodes > 0 {
 		item.Metrics["drc_per_node_count"] = scalarStat(numberPointer(duplicates / *nodes))
 	}
+	var groupDuplicates map[string]map[float64]float64
 	duplicateTimes := map[float64]float64{}
 	eligibleDuplicates := []analysisPoint{}
 	if !message.publishedAt.IsZero() {
 		for at, count := range a.duplicateTimes[key] {
+			if at.node == message.publisher {
+				continue
+			}
 			seconds := time.Unix(0, at.at).Sub(message.publishedAt).Seconds()
 			if seconds >= 0 {
 				duplicateTimes[seconds] += float64(count)
+				if len(a.nodeGroups) > 0 || len(a.groupConflicts) > 0 {
+					if groupDuplicates == nil {
+						groupDuplicates = make(map[string]map[float64]float64)
+					}
+					group := a.nodeGroups[at.node]
+					if groupDuplicates[group] == nil {
+						groupDuplicates[group] = make(map[float64]float64)
+					}
+					groupDuplicates[group][seconds] += float64(count)
+				}
 				if population[at.node] {
 					eligibleDuplicates = append(eligibleDuplicates, analysisPoint{X: seconds, Y: float64(count)})
 				}
@@ -247,5 +276,5 @@ func (a *researchAccumulator) projectMessage(ctx context.Context, key messageMet
 	}
 	item.DuplicateTimeline = cumulativePoints(duplicateTimes, 1)
 
-	return researchMessageProjection{item: item, population: population, eligibleDuplicates: eligibleDuplicates, published: true}, ctx.Err()
+	return researchMessageProjection{item: item, groupDuplicates: groupDuplicates, population: population, eligibleDuplicates: eligibleDuplicates, published: true}, ctx.Err()
 }

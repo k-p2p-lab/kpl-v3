@@ -97,10 +97,6 @@ func TestKPLLifecycleInvalidConstructorOptions(t *testing.T) {
 	})
 }
 
-type kplDirectIDHost struct{ host.Host }
-
-func (kplDirectIDHost) ID() peer.ID { return "bc" }
-
 func TestKPLPubSubInitializationFailureReleasesResources(t *testing.T) {
 	failure := errors.New("initialization failed")
 	for name, options := range map[string][]Option{
@@ -194,7 +190,7 @@ func TestKPLInitialDirectConnectStopsDuringDelayAndQueueWait(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			gs := &GossipSubRouter{
-				p:       &PubSub{ctx: ctx, host: kplDirectIDHost{}},
+				p:       &PubSub{ctx: ctx},
 				params:  GossipSubParams{DirectConnectInitialDelay: delay},
 				direct:  map[peer.ID]struct{}{"one": {}, "two": {}},
 				connect: make(chan connectInfo),

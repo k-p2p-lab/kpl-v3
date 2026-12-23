@@ -36,7 +36,7 @@ func calculateGraph(ctx context.Context, raw analysisGraph) (graphStatistics, er
 		out.Values[key] = nil
 	}
 	out.Values["node_count"] = numberPointer(float64(n))
-	if n == 0 {
+	if n == 0 && len(raw.Edges) == 0 {
 		return out, nil
 	}
 	adj := make([][]int, n)
@@ -280,10 +280,6 @@ func (cache *analysisGraphCache) calculate(ctx context.Context, raw analysisGrap
 
 // Expensive graph calculations run in bounded workers. Each observation owns
 // its output, so completion order never changes the saved timeline or groups.
-func enrichAnalysisGraphs(ctx context.Context, observations []analysisObservation) error {
-	return enrichAnalysisGraphsWithWorkers(ctx, observations, analysisParallelism())
-}
-
 func enrichAnalysisGraphsWithWorkers(ctx context.Context, observations []analysisObservation, workers int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -309,6 +305,40 @@ func enrichAnalysisGraphsWithWorkers(ctx context.Context, observations []analysi
 	})
 }
 
+// Graph-wide properties have no single Peer to average. Compute them on
+// the group's induced graph. Per-Peer centralities and degrees continue to
+// use the complete observed graph, so cross-group neighbors remain visible.
+func partitionAnalysisGraph(raw analysisGraph) map[string]*analysisGraph {
+	byGroup := make(map[string]*analysisGraph)
+	if len(raw.Groups) != len(raw.Nodes) {
+		return byGroup
+	}
+	local := make([]int, len(raw.Nodes))
+	for i, node := range raw.Nodes {
+		group := raw.Groups[i]
+		if group == "" {
+			continue
+		}
+		sub := byGroup[group]
+		if sub == nil {
+			sub = &analysisGraph{Protocol: raw.Protocol}
+			byGroup[group] = sub
+		}
+		local[i] = len(sub.Nodes)
+		sub.Nodes = append(sub.Nodes, node)
+	}
+	// calculateGraph validated the complete graph's endpoint indices.
+	for _, edge := range raw.Edges {
+		from, to := edge[0], edge[1]
+		g := raw.Groups[from]
+		if g != "" && g == raw.Groups[to] {
+			sub := byGroup[g]
+			sub.Edges = append(sub.Edges, [2]int{local[from], local[to]})
+		}
+	}
+	return byGroup
+}
+
 func enrichAnalysisObservation(ctx context.Context, observation *analysisObservation, cache *analysisGraphCache) error {
 	for _, raw := range observation.Graphs {
 		if err := ctx.Err(); err != nil {
@@ -318,6 +348,7 @@ func enrichAnalysisObservation(ctx context.Context, observation *analysisObserva
 		if err != nil {
 			return err
 		}
+		subgraphs := partitionAnalysisGraph(raw)
 		for gi := range observation.Groups {
 			group := &observation.Groups[gi]
 			for li := range group.Layers {
@@ -332,6 +363,18 @@ func enrichAnalysisObservation(ctx context.Context, observation *analysisObserva
 					}
 					layer.Clustering = calculated.Values["clustering_coefficient"]
 					continue
+				}
+				if sub := subgraphs[group.Group]; sub != nil {
+					within := calculated
+					if len(sub.Nodes) != len(raw.Nodes) {
+						within, err = cache.calculate(ctx, *sub)
+						if err != nil {
+							return err
+						}
+					}
+					for _, key := range []string{"diameter", "shortest_path_length", "assortativity", "modularity", "connected_pair_fraction"} {
+						layer.Metrics[key] = within.Values[key]
+					}
 				}
 				for key, values := range calculated.PerNode {
 					count, mean := 0, 0.

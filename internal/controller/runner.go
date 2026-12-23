@@ -185,6 +185,14 @@ func New(config ServerConfig, logger *slog.Logger) *Server {
 	if config.ArchiveMiBPerSecond != nil {
 		archiveRate = *config.ArchiveMiBPerSecond
 	}
+	agentClient := &http.Client{Timeout: 10 * time.Second}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone()
+		if transport.IdleConnTimeout == 0 || transport.IdleConnTimeout > model.AgentControlIdleTimeout {
+			transport.IdleConnTimeout = model.AgentControlIdleTimeout
+		}
+		agentClient.Transport = transport
+	}
 	server := &Server{
 		archiveMiBPerSecond:    archiveRate,
 		libraryDownloadSlots:   make(chan struct{}, 2),
@@ -196,7 +204,7 @@ func New(config ServerConfig, logger *slog.Logger) *Server {
 		auth:                   newBrowserAuth(),
 		config:                 config,
 		state:                  newState(config.DataDir),
-		client:                 &http.Client{Timeout: 10 * time.Second},
+		client:                 agentClient,
 		logger:                 logger,
 		cancels:                make(map[string]context.CancelFunc),
 		resultArchives:         make(map[string]resultArchiveInfo),
@@ -828,7 +836,7 @@ func (s *Server) phaseOperationError(ctx context.Context, runID string, phase sc
 		return err
 	}
 	event := model.TraceEvent{
-		RunID: runID, NodeID: node.ID, AgentID: node.AgentID, Topic: topic,
+		RunID: runID, NodeID: node.ID, Group: node.Group, AgentID: node.AgentID, Topic: topic,
 		Type:   "phase-operation-failed",
 		Fields: map[string]any{"phase": phase.Name, "job": phase.Job, "action": phase.Action, "error": err.Error()},
 	}

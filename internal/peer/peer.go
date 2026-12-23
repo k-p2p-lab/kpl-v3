@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,37 +31,35 @@ import (
 )
 
 type Server struct {
-	attacks           *attackRuntime
-	networkSchedule   *peerNetworkSchedule
-	networkApplied    atomic.Pointer[networkAppliedState]
-	profileUpdates    profileUpdateState
-	profileApplied    atomic.Pointer[profileAppliedState]
-	config            model.PeerProcessConfig
-	host              host.Host
-	dht               *dht.IpfsDHT
-	pubsub            *pubsub.PubSub
-	topics            map[string]*pubsub.Topic
-	subs              []*pubsub.Subscription
-	consumersDone     chan struct{}
-	relays            []pubsub.RelayCancelFunc
-	scoreMu           sync.RWMutex
-	scoreObservedAt   time.Time
-	scoreSample       *model.PeerScoreSample
-	peerScores        map[string]float64
-	scorePeerIDs      peerIDStrings
-	bandwidth         *bandwidthReporter
-	telemetry         *telemetry
-	logger            *slog.Logger
-	startedAt         time.Time
-	publishSeq        atomic.Uint64
-	meshFrozen        atomic.Bool
-	topology          topologyCommandState
-	publishGate       publicationGate
-	publishing        publicationBridge
-	mesh              meshTracker
-	discoveryMu       sync.Mutex
-	discoveryFailures map[peer.ID]time.Time
-	closeOnce         sync.Once
+	attacks         *attackRuntime
+	networkSchedule *peerNetworkSchedule
+	networkApplied  atomic.Pointer[networkAppliedState]
+	profileUpdates  profileUpdateState
+	profileApplied  atomic.Pointer[profileAppliedState]
+	config          model.PeerProcessConfig
+	host            host.Host
+	dht             *dht.IpfsDHT
+	pubsub          *pubsub.PubSub
+	topics          map[string]*pubsub.Topic
+	subs            []*pubsub.Subscription
+	consumersDone   chan struct{}
+	relays          []pubsub.RelayCancelFunc
+	scoreMu         sync.RWMutex
+	scoreObservedAt time.Time
+	scoreSample     *model.PeerScoreSample
+	peerScores      map[string]float64
+	scorePeerIDs    peerIDStrings
+	bandwidth       *bandwidthReporter
+	telemetry       *telemetry
+	logger          *slog.Logger
+	startedAt       time.Time
+	publishSeq      atomic.Uint64
+	meshFrozen      atomic.Bool
+	topology        topologyCommandState
+	publishGate     publicationGate
+	publishing      publicationBridge
+	mesh            meshTracker
+	closeOnce       sync.Once
 }
 
 type envelope struct {
@@ -76,10 +73,9 @@ type envelope struct {
 }
 
 type bootstrapNode struct {
-	NodeID     string   `json:"nodeId"`
-	PeerID     string   `json:"peerId"`
-	Addresses  []string `json:"addresses"`
-	Subscribed bool     `json:"subscribed,omitempty"`
+	NodeID    string   `json:"nodeId"`
+	PeerID    string   `json:"peerId"`
+	Addresses []string `json:"addresses"`
 }
 
 func Run(ctx context.Context, configPath string, logger *slog.Logger) error {
@@ -336,7 +332,7 @@ func (s *Server) Run(parentCtx context.Context) (runErr error) {
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       30 * time.Second,
+		IdleTimeout:       model.PeerAPIIdleTimeout,
 	}
 	listener, err := net.Listen("tcp", s.config.APListen)
 	if err != nil {
@@ -500,9 +496,6 @@ func (s *Server) startPubSub(ctx context.Context) error {
 			}()
 		}
 	}
-	if config.Discovery == nil && strings.TrimSpace(s.config.ControllerURL) != "" {
-		go s.discoveryLoop(ctx)
-	}
 	return nil
 }
 
@@ -653,31 +646,6 @@ func (s *Server) connectBootstrap(ctx context.Context) error {
 	return connectBootstrapPeers(ctx, s.config, s.host.ID(), s.fetchBootstrap, s.host.Connect)
 }
 
-func (s *Server) fetchBootstrap(ctx context.Context) ([]bootstrapNode, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.config.ControllerURL, "/")+"/api/v1/bootstrap", nil)
-	if err != nil {
-		return nil, err
-	}
-	if s.config.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.config.Token)
-	}
-	req.URL.RawQuery = s.registryQuery().Encode()
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("bootstrap registry returned %s", resp.Status)
-	}
-	var nodes []bootstrapNode
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&nodes); err != nil {
-		return nil, err
-	}
-	return nodes, nil
-}
-
 func addrInfo(node bootstrapNode) (peer.AddrInfo, error) {
 	id, err := peer.Decode(node.PeerID)
 	if err != nil {
@@ -770,16 +738,6 @@ func (s *Server) reportStatus(ctx context.Context, state, message string) error 
 		return err
 	}
 	return s.telemetry.reportNode(ctx, node)
-}
-
-func (s *Server) recordPeerScores(scores map[peer.ID]float64) {
-	copyScores := make(map[string]float64, len(scores))
-	for peerID, score := range scores {
-		copyScores[peerID.String()] = score
-	}
-	s.scoreMu.Lock()
-	s.peerScores = copyScores
-	s.scoreMu.Unlock()
 }
 
 func deterministicIdentity(runID string, seed int64) (libcrypto.PrivKey, error) {

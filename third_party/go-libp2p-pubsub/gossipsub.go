@@ -583,27 +583,8 @@ type GossipSubRouter struct {
 }
 
 type connectInfo struct {
-	p           peer.ID
-	spr         *record.Envelope
-	directAfter time.Time
-}
-
-// When both endpoints dial on the same tick, TCP can connect the two
-// outbound TLS clients to each other. Share a single head start across the
-// entire batch, so this delay never accumulates per peer or stalls heartbeat.
-const directConnectHeadStart = 20 * time.Millisecond
-
-func (ci connectInfo) waitForDirectPeer(ctx context.Context, local peer.ID) error {
-	if !ci.directAfter.IsZero() && local > ci.p {
-		if delay := time.Until(ci.directAfter); delay > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-	}
-	return ctx.Err()
+	p   peer.ID
+	spr *record.Envelope
 }
 
 func (gs *GossipSubRouter) Protocols() []protocol.ID {
@@ -651,36 +632,14 @@ func (gs *GossipSubRouter) initialDirectConnect() {
 		return
 	case <-timer.C:
 	}
-	peers := make([]peer.ID, 0, len(gs.direct))
 	for p := range gs.direct {
-		peers = append(peers, p)
-	}
-	gs.prioritizeDirectDials(peers)
-	directAfter := time.Now().Add(directConnectHeadStart)
-	for _, p := range peers {
 		if gs.p.ctx.Err() != nil {
 			return
 		}
 		select {
 		case <-gs.p.ctx.Done():
 			return
-		case gs.connect <- connectInfo{p: p, directAfter: directAfter}:
-		}
-	}
-}
-
-// Keep the first connector slots available for peers we should dial now.
-// The order within either group is immaterial.
-func (gs *GossipSubRouter) prioritizeDirectDials(peers []peer.ID) {
-	if len(peers) < 2 {
-		return
-	}
-	local := gs.p.host.ID()
-	next := 0
-	for i, p := range peers {
-		if local < p {
-			peers[next], peers[i] = peers[i], peers[next]
-			next++
+		case gs.connect <- connectInfo{p: p}:
 		}
 	}
 }
@@ -1317,10 +1276,9 @@ func (gs *GossipSubRouter) connector() {
 	for {
 		select {
 		case ci := <-gs.connect:
-			if ci.waitForDirectPeer(gs.p.ctx, gs.p.host.ID()) != nil {
+			if gs.p.ctx.Err() != nil {
 				return
 			}
-			// The other endpoint may have connected during the wait.
 			if gs.p.host.Network().Connectedness(ci.p) == network.Connected {
 				continue
 			}
@@ -2158,26 +2116,15 @@ func (gs *GossipSubRouter) directConnect() {
 		return
 	}
 
-	var toconnect []peer.ID
 	for p := range gs.direct {
-		_, connected := gs.peers[p]
-		if !connected {
-			toconnect = append(toconnect, p)
+		if _, connected := gs.peers[p]; connected {
+			continue
 		}
-	}
-
-	// Preserve the random map order when only part of the batch can fit.
-	// Always biasing that subset by ID could starve the remaining peers.
-	if len(toconnect) <= cap(gs.connect)-len(gs.connect) {
-		gs.prioritizeDirectDials(toconnect)
-	}
-	directAfter := time.Now().Add(directConnectHeadStart)
-	for _, p := range toconnect {
 		if gs.p.ctx.Err() != nil {
 			return
 		}
 		select {
-		case gs.connect <- connectInfo{p: p, directAfter: directAfter}:
+		case gs.connect <- connectInfo{p: p}:
 		default:
 			// Retry on a later heartbeat instead of accumulating blocked
 			// goroutines while the bounded connector queue is full.

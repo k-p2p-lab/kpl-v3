@@ -88,12 +88,12 @@ type windowReceipts struct {
 }
 
 type sessionWindowAccumulator struct {
-	enabled      bool
-	incomplete   bool
-	sessions     map[measurementSessionKey]*measurementSession
-	publications map[messageMetricKey]windowPublication
-	receipts     map[messageMetricKey]map[measurementSessionKey]*windowReceipts
-	terminations map[string][]time.Time
+	enabled         bool
+	incompleteNodes map[string]bool
+	sessions        map[measurementSessionKey]*measurementSession
+	publications    map[messageMetricKey]windowPublication
+	receipts        map[messageMetricKey]map[measurementSessionKey]*windowReceipts
+	terminations    map[string][]time.Time
 }
 
 func (w *sessionWindowAccumulator) observe(event model.TraceEvent) {
@@ -149,7 +149,10 @@ func (w *sessionWindowAccumulator) observe(event model.TraceEvent) {
 			}
 		}
 	} else if isLifecycle || definition == sessionWindowDefinition {
-		w.incomplete = true
+		if w.incompleteNodes == nil {
+			w.incompleteNodes = make(map[string]bool)
+		}
+		w.incompleteNodes[event.NodeID] = true
 	}
 	key := messageMetricKey{event.Topic, event.MessageID}
 	if event.Type == "publish" && definition == sessionWindowDefinition {
@@ -252,13 +255,23 @@ type sessionTopicIndex struct {
 // Sorting lifecycle boundaries once and sweeping publication times avoids
 // scanning every historical session for every message. The remaining work is
 // proportional to actual candidate message/session pairs and their receipts.
-func (w *sessionWindowAccumulator) summarize(runID string, asOf time.Time, published, delivered, duplicates int) (model.Metrics, []propagationSample) {
-	metrics, samples, _ := w.summarizeContext(context.Background(), runID, asOf, published, delivered, duplicates)
-	return metrics, samples
-}
-func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID string, asOf time.Time, published, delivered, duplicates int) (model.Metrics, []propagationSample, error) {
-	result := model.Metrics{Definition: sessionWindowDefinition, RunID: runID, Published: published, Delivered: delivered, Duplicates: duplicates,
-		LegacyPublications: max(0, published-len(w.publications)), MeasurementIncomplete: w.incomplete}
+func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID string, asOf time.Time, published, delivered, duplicates int, groups metricGroups) (model.Metrics, []propagationSample, error) {
+	result := deliverySummary{Metrics: model.Metrics{Definition: sessionWindowDefinition, RunID: runID, Published: published, Delivered: delivered, Duplicates: duplicates,
+		LegacyPublications: max(0, published-len(w.publications))}}
+	for _, group := range groups.byName {
+		group.LegacyPublications = group.Published
+	}
+	incomplete := func(node string) {
+		result.MeasurementIncomplete = true
+		// A dispatch target can be silent. Attribute missing evidence using
+		// the final membership index without creating a receiver session.
+		if row := groups.group(groups.names[node]); row != nil {
+			row.MeasurementIncomplete = true
+		}
+	}
+	for node := range w.incompleteNodes {
+		incomplete(node)
+	}
 	topics := make(map[string]*sessionTopicIndex)
 	knownStartNodes := make(map[string]struct{})
 	indexFor := func(topic string) *sessionTopicIndex {
@@ -273,7 +286,7 @@ func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID s
 		}
 		evaluated, known := evaluateSession(session)
 		if !known {
-			result.MeasurementIncomplete = true
+			incomplete(session.key.nodeID)
 			continue
 		}
 		knownStartNodes[session.key.nodeID] = struct{}{}
@@ -284,7 +297,7 @@ func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID s
 			}
 		}
 		if evaluated.end != nil && evaluated.aliveThrough.After(*evaluated.end) {
-			result.MeasurementIncomplete = true
+			incomplete(session.key.nodeID)
 			continue
 		}
 		for topic := range session.topics {
@@ -299,28 +312,38 @@ func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID s
 		if err := ctx.Err(); err != nil {
 			return model.Metrics{}, nil, err
 		}
+		sender := groups.byNode[publication.publisher]
+		if sender != nil && sender.LegacyPublications > 0 {
+			sender.LegacyPublications--
+		}
 		// Local-only publications have no remote delivery cohort or window.
 		if publication.local {
 			continue
 		}
 		if !publication.valid {
-			result.MeasurementIncomplete = true
+			incomplete(publication.publisher)
 			continue
 		}
 		// The dispatch snapshot is only a missing-evidence audit hint. It never
 		// adds a receiver to either cohort or overrides actual session timing.
 		for _, nodeID := range publication.auditTargets {
 			if _, known := knownStartNodes[nodeID]; nodeID != "" && !known {
-				result.MeasurementIncomplete = true
+				incomplete(nodeID)
 			}
 		}
 		window := publication.deadline.Sub(publication.at).String()
-		if !containsWindow(result.DeliveryWindows, window) {
-			result.DeliveryWindows = append(result.DeliveryWindows, window)
+		result.addWindow(window)
+		if sender != nil {
+			sender.addWindow(window)
+			if asOf.Before(publication.deadline) {
+				sender.PendingPublications++
+			} else {
+				sender.FinalizedPublications++
+			}
 		}
 		for session := range w.receipts[key] {
 			if session.sessionID == "" {
-				result.MeasurementIncomplete = true
+				incomplete(session.nodeID)
 			}
 		}
 		if asOf.Before(publication.deadline) {
@@ -330,9 +353,7 @@ func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID s
 		result.FinalizedPublications++
 		indexFor(key.topic).publications = append(indexFor(key.topic).publications, publication)
 	}
-	sort.Strings(result.DeliveryWindows)
 	var samples []propagationSample
-	var latencies []float64
 	for _, index := range topics {
 		sort.Slice(index.starts, func(i, j int) bool { return index.starts[i].source.start.at.Before(index.starts[j].source.start.at) })
 		sort.Slice(index.ends, func(i, j int) bool { return index.ends[i].end.Before(*index.ends[j].end) })
@@ -352,6 +373,7 @@ func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID s
 				delete(active, index.ends[end].source.key)
 				end++
 			}
+			window := publication.deadline.Sub(publication.at).String()
 			for key, session := range active {
 				if err := ctx.Err(); err != nil {
 					return model.Metrics{}, nil, err
@@ -359,84 +381,81 @@ func (w *sessionWindowAccumulator) summarizeContext(ctx context.Context, runID s
 				if key.nodeID == publication.publisher {
 					continue
 				}
-				if session.aliveThrough.Before(publication.at) {
-					result.PublicationAvailabilityUnknownPairs++
-					result.AvailabilityUnknownPairs++
-					continue
+				var receipt windowReceiptResult
+				if !session.aliveThrough.Before(publication.at) {
+					receipt = inspectWindowReceipts(w.receipts[publication.key][key], publication, session)
 				}
-				result.InitialExpectedDeliveries++
-				receipt := inspectWindowReceipts(w.receipts[publication.key][key], publication, session)
-				departed := session.end != nil && session.end.Before(publication.deadline)
-				stable := !departed && !session.aliveThrough.Before(publication.deadline)
-				if receipt.ontime != nil {
-					result.InitialEligibleDeliveries++
-				} else if receipt.invalid || (departed && !session.stopComplete) || (!departed && session.completeUntil.Before(publication.deadline)) {
-					result.InitialUnknownDeliveries++
-				}
-				if departed {
-					result.DepartedPairs++
-					continue
-				}
-				if !stable {
-					result.ContinuityUnknownPairs++
-					result.AvailabilityUnknownPairs++
-					continue
-				}
-				result.ExpectedDeliveries++
-				if receipt.ontime == nil {
-					if receipt.invalid || session.completeUntil.Before(publication.deadline) {
-						result.UnknownDeliveries++
-					} else {
-						result.MissedDeliveries++
-					}
-					if receipt.late {
-						result.LateDeliveries++
-					}
-					if receipt.invalid {
-						result.InvalidLatencySamples++
-					}
-					continue
-				}
-				result.EligibleDeliveries++
-				result.EligibleDuplicates += receipt.duplicates
-				value := receipt.ontime.value
-				if value.latencyAvailable && value.latencyMS >= 0 && !math.IsNaN(value.latencyMS) && !math.IsInf(value.latencyMS, 0) {
-					latencies = append(latencies, value.latencyMS)
+				if result.windowPair(publication, session, receipt) {
+					value := receipt.ontime.value
 					samples = append(samples, propagationSample{key: propagationSeriesKey{value.agentID, publication.key.topic}, seconds: value.latencyMS / 1000, nodeID: key.nodeID})
-				} else if value.latencyAvailable {
-					result.InvalidLatencySamples++
+				}
+				if group := groups.byNode[key.nodeID]; group != nil {
+					group.addWindow(window)
+					group.windowPair(publication, session, receipt)
 				}
 			}
 		}
 	}
-	result.DeliveryRatioAvailable = result.ExpectedDeliveries > 0
-	if result.DeliveryRatioAvailable {
-		result.Reachability = float64(result.EligibleDeliveries) / float64(result.ExpectedDeliveries)
-		result.DeliveryRatioUpperBound = float64(result.EligibleDeliveries+result.UnknownDeliveries) / float64(result.ExpectedDeliveries)
+	result.finishDelivery()
+	return result.Metrics, samples, ctx.Err()
+}
+
+func (s *deliverySummary) addWindow(window string) {
+	if !containsWindow(s.DeliveryWindows, window) {
+		s.DeliveryWindows = append(s.DeliveryWindows, window)
 	}
-	result.InitialDeliveryRatioAvailable = result.InitialExpectedDeliveries > 0
-	result.StableCoverageAvailable = result.InitialExpectedDeliveries > 0
-	if result.InitialExpectedDeliveries > 0 {
-		result.InitialDeliveryRatio = float64(result.InitialEligibleDeliveries) / float64(result.InitialExpectedDeliveries)
-		result.InitialDeliveryRatioUpperBound = float64(result.InitialEligibleDeliveries+result.InitialUnknownDeliveries) / float64(result.InitialExpectedDeliveries)
-		result.StableCoverage = float64(result.ExpectedDeliveries) / float64(result.InitialExpectedDeliveries)
-		result.StableCoverageUpperBound = float64(result.ExpectedDeliveries+result.ContinuityUnknownPairs) / float64(result.InitialExpectedDeliveries)
+}
+
+// windowPair counts an evaluated publication / receiver session pair. Only
+// a stable, on-time receipt with valid latency contributes a propagation sample.
+func (s *deliverySummary) windowPair(publication windowPublication, session *evaluatedSession, receipt windowReceiptResult) bool {
+	if session.aliveThrough.Before(publication.at) {
+		s.PublicationAvailabilityUnknownPairs++
+		s.AvailabilityUnknownPairs++
+		return false
 	}
-	result.DuplicateSamples = result.EligibleDeliveries
-	if result.DuplicateSamples > 0 {
-		result.AverageDuplicates = float64(result.EligibleDuplicates) / float64(result.DuplicateSamples)
+	s.InitialExpectedDeliveries++
+	departed := session.end != nil && session.end.Before(publication.deadline)
+	if receipt.ontime != nil {
+		s.InitialEligibleDeliveries++
+	} else if receipt.invalid || (departed && !session.stopComplete) || (!departed && session.completeUntil.Before(publication.deadline)) {
+		s.InitialUnknownDeliveries++
 	}
-	result.LatencySamples = len(latencies)
-	if len(latencies) > 0 {
-		sort.Float64s(latencies)
-		// Samples are finite and nonnegative. Update the mean directly so
-		// their sum cannot overflow an otherwise JSON-encodable result.
-		for i, value := range latencies {
-			result.AverageLatencyMS += (value - result.AverageLatencyMS) / float64(i+1)
+	if departed {
+		s.DepartedPairs++
+		return false
+	}
+	if session.aliveThrough.Before(publication.deadline) {
+		s.ContinuityUnknownPairs++
+		s.AvailabilityUnknownPairs++
+		return false
+	}
+	s.ExpectedDeliveries++
+	if receipt.ontime == nil {
+		if receipt.invalid || session.completeUntil.Before(publication.deadline) {
+			s.UnknownDeliveries++
+		} else {
+			s.MissedDeliveries++
 		}
-		result.P95LatencyMS = latencies[int(math.Ceil(0.95*float64(len(latencies))))-1]
+		if receipt.late {
+			s.LateDeliveries++
+		}
+		if receipt.invalid {
+			s.InvalidLatencySamples++
+		}
+		return false
 	}
-	return result, samples, ctx.Err()
+	s.EligibleDeliveries++
+	s.EligibleDuplicates += receipt.duplicates
+	value := receipt.ontime.value
+	if value.validLatency() {
+		s.latencies = append(s.latencies, value.latencyMS)
+		return true
+	}
+	if value.latencyAvailable {
+		s.InvalidLatencySamples++
+	}
+	return false
 }
 
 func containsWindow(windows []string, candidate string) bool {

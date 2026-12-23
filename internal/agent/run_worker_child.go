@@ -204,10 +204,16 @@ func NewRunWorkerHandler(ctx context.Context, kind string, raw json.RawMessage, 
 			default:
 				err = errors.New("unsupported Peer experiment process action")
 			}
-			reply := runWorkerReply{Node: nodeReply(request.NodeID)}
 			if err != nil {
-				reply.Error, reply.Status = err.Error(), topologyProxyErrorStatus(err)
-			} else if result != nil {
+				if request.Action != "topology" {
+					return nil, err
+				}
+				// An RPC error discards the reply. Preserve the topology
+				// status so the Controller can distinguish a lost response.
+				return runWorkerReply{Error: err.Error(), Status: topologyProxyErrorStatus(err)}, nil
+			}
+			reply := runWorkerReply{Node: nodeReply(request.NodeID)}
+			if result != nil {
 				reply.Result, err = json.Marshal(result)
 			}
 			return reply, err

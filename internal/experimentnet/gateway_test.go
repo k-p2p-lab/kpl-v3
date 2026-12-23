@@ -1,12 +1,49 @@
 package experimentnet
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
+
+func TestGatewayReleasesIdleConnectionsBeforePeer(t *testing.T) {
+	transport := newGatewayTransport()
+	if idle := transport.IdleConnTimeout; idle <= 0 || idle >= model.PeerAPIIdleTimeout {
+		t.Fatalf("gateway reuses idle connections for %s, Peer closes them after %s", idle, model.PeerAPIIdleTimeout)
+	}
+}
+
+func TestGatewayTopologyTransportFailure(t *testing.T) {
+	config := GatewayConfig{Token: "local", ControllerURL: "http://controller:8080", Subnet: "10.11.0.0/16"}
+	for _, tc := range []struct {
+		path string
+		err  error
+		want int
+	}{
+		{"/topology", io.ErrUnexpectedEOF, http.StatusServiceUnavailable},
+		{"/topology", context.DeadlineExceeded, http.StatusGatewayTimeout},
+		{"/publish", io.ErrUnexpectedEOF, http.StatusBadGateway},
+	} {
+		handler, err := GatewayHandler(config, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, tc.err
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/peers/10.11.1.2"+tc.path, nil)
+		r.Header.Set("Authorization", "Bearer local")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("%s interrupted by %v: status=%d, want %d", tc.path, tc.err, w.Code, tc.want)
+		}
+	}
+}
 
 func TestGatewayRoutesOnlyConfiguredControlAndPeerAPI(t *testing.T) {
 	config := GatewayConfig{Token: "secret", ControllerURL: "http://controller:8080", Agents: map[string]string{"agent-one": "http://agent:8090"}, Subnet: "10.11.0.0/16"}

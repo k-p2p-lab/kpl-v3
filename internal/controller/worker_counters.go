@@ -17,68 +17,29 @@ type workerCounterSeries struct {
 }
 
 type eventCounterFamily struct {
-	name   string
-	vector *prometheus.CounterVec
+	opts   prometheus.CounterOpts
 	labels []string
+	desc   *prometheus.Desc
 }
 
-func (m *controllerMetrics) counterFamilies() []eventCounterFamily {
-	return []eventCounterFamily{
-		{"events", m.events, []string{"run_id", "agent_id", "event_type", "topic"}},
-		{"messageBytes", m.messageBytes, []string{"run_id", "agent_id", "topic", "direction", "encoding"}},
-		{"controlRPCs", m.controlRPCs, []string{"run_id", "agent_id", "direction", "control_type"}},
-		{"controlEntries", m.controlEntries, []string{"run_id", "agent_id", "direction", "control_type"}},
-		{"controlMessageIDs", m.controlMessageIDs, []string{"run_id", "agent_id", "direction", "control_type"}},
-		{"controlPXRecords", m.controlPXRecords, []string{"run_id", "agent_id", "direction", "control_type"}},
-		{"operationFailures", m.operationFailures, []string{"run_id", "agent_id", "action"}},
-		{"droppedEvents", m.droppedEvents, []string{"run_id", "agent_id"}},
+func newEventCounterFamily(name, help string, labels ...string) eventCounterFamily {
+	return eventCounterFamily{
+		opts:   prometheus.CounterOpts{Name: name, Help: help},
+		labels: labels,
+		desc:   prometheus.NewDesc(name, help, labels, nil),
 	}
 }
 
-type controllerEventCollector struct{ metrics *controllerMetrics }
-
-func newControllerEventCollector(m *controllerMetrics) *controllerEventCollector {
-	m.counterDescriptions = make(map[string]*prometheus.Desc)
-	m.counterVectors = make(map[string]*prometheus.CounterVec)
-	for _, family := range m.counterFamilies() {
-		ch := make(chan *prometheus.Desc, 1)
-		family.vector.Describe(ch)
-		m.counterDescriptions[family.name] = <-ch
-		m.counterVectors[family.name] = family.vector
-	}
-	return &controllerEventCollector{metrics: m}
-}
-func (c *controllerEventCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, family := range c.metrics.counterFamilies() {
-		ch <- c.metrics.counterDescriptions[family.name]
-	}
-}
-func (c *controllerEventCollector) Collect(ch chan<- prometheus.Metric) {
-	skip, err := c.collectCurrent(ch)
-	if err == nil && c.metrics.state.journalOnly {
-		err = c.metrics.state.walkWorkerSummaries(skip, func(summary runWorkerSummary) error {
-			if summary.Retired {
-				return c.emitCounters(ch, summary.Counters)
-			}
-			return nil
-		})
-	}
-	if err != nil {
-		ch <- prometheus.NewInvalidMetric(c.metrics.counterDescriptions["events"], err)
-	}
-}
-
-func (c *controllerEventCollector) collectCurrent(ch chan<- prometheus.Metric) (map[string]bool, error) {
-	m := c.metrics
+func (m *eventCounters) collectCurrentCounters(ch chan<- prometheus.Metric) (map[string]bool, error) {
 	// Snapshot the active/cached label owners while serializing with sealing.
 	// No filesystem access or historical decode holds the ingestion lock.
 	m.lifecycleMu.Lock()
-	skip := make(map[string]bool, len(m.counterRunIDs)+len(m.sealed))
-	for id := range m.counterRunIDs {
+	skip := make(map[string]bool, len(m.counterRuns)+len(m.sealed))
+	for id := range m.counterRuns {
 		skip[id] = true
 	}
-	for _, family := range m.counterFamilies() {
-		family.vector.Collect(ch)
+	for _, counter := range m.counters {
+		counter.Collect(ch)
 	}
 	cached := make([][]workerCounterSeries, 0, len(m.sealed))
 	for id, rows := range m.sealed {
@@ -87,16 +48,16 @@ func (c *controllerEventCollector) collectCurrent(ch chan<- prometheus.Metric) (
 	}
 	m.lifecycleMu.Unlock()
 	for _, rows := range cached {
-		if err := c.emitCounters(ch, rows); err != nil {
+		if err := emitCounters(ch, rows); err != nil {
 			return skip, err
 		}
 	}
 	return skip, nil
 }
 
-func (c *controllerEventCollector) emitCounters(ch chan<- prometheus.Metric, rows []workerCounterSeries) error {
+func emitCounters(ch chan<- prometheus.Metric, rows []workerCounterSeries) error {
 	for _, row := range rows {
-		desc := c.metrics.counterDescriptions[row.Family]
+		desc := eventCounterFamilies[row.Family].desc
 		if desc == nil || math.IsNaN(row.Value) || math.IsInf(row.Value, 0) || row.Value < 0 {
 			return fmt.Errorf("invalid persisted event counter")
 		}
@@ -111,7 +72,7 @@ func (c *controllerEventCollector) emitCounters(ch chan<- prometheus.Metric, row
 
 // Caller holds lifecycleMu. Closed Runs update compact scalar records rather
 // than recreating CounterVec objects and Agent/topic initialization caches.
-func (m *controllerMetrics) addEventCounter(family string, labels []string, value float64) {
+func (m *eventCounters) addEventCounter(family string, labels []string, value float64) {
 	if len(labels) > 0 {
 		if rows, closed := m.sealed[labels[0]]; closed {
 			for i := range rows {
@@ -123,25 +84,25 @@ func (m *controllerMetrics) addEventCounter(family string, labels []string, valu
 			m.sealed[labels[0]] = append(rows, workerCounterSeries{Family: family, Labels: slices.Clone(labels), Value: value})
 			return
 		}
+		if m.counterRuns[labels[0]] == nil {
+			m.counterRuns[labels[0]] = make(initializedAgentTopics)
+		}
 	}
-	if len(labels) > 0 {
-		m.counterRunIDs[labels[0]] = true
-	}
-	if vector := m.counterVectors[family]; vector != nil {
+	if vector := m.counters[family]; vector != nil {
 		vector.WithLabelValues(labels...).Add(value)
 	}
 }
 
-func (m *controllerMetrics) sealRunCounters(id string) ([]workerCounterSeries, error) {
+func (m *eventCounters) sealRunCounters(id string) ([]workerCounterSeries, error) {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	if existing, closed := m.sealed[id]; closed {
 		return cloneWorkerCounters(existing), nil
 	}
 	var rows []workerCounterSeries
-	for _, family := range m.counterFamilies() {
+	for name, counter := range m.counters {
 		ch := make(chan prometheus.Metric)
-		go func() { family.vector.Collect(ch); close(ch) }()
+		go func() { counter.Collect(ch); close(ch) }()
 		var firstErr error
 		for metric := range ch {
 			data := new(dto.Metric)
@@ -156,9 +117,9 @@ func (m *controllerMetrics) sealRunCounters(id string) ([]workerCounterSeries, e
 			if labels["run_id"] != id {
 				continue
 			}
-			row := workerCounterSeries{Family: family.name, Value: data.GetCounter().GetValue()}
-			for _, name := range family.labels {
-				row.Labels = append(row.Labels, labels[name])
+			row := workerCounterSeries{Family: name, Value: data.GetCounter().GetValue()}
+			for _, key := range eventCounterFamilies[name].labels {
+				row.Labels = append(row.Labels, labels[key])
 			}
 			rows = append(rows, row)
 		}
@@ -166,26 +127,11 @@ func (m *controllerMetrics) sealRunCounters(id string) ([]workerCounterSeries, e
 			return nil, firstErr
 		}
 	}
-	for _, family := range m.counterFamilies() {
-		family.vector.DeletePartialMatch(prometheus.Labels{"run_id": id})
-	}
-	m.initializedAgents.Range(func(key, _ any) bool {
-		if key.([2]string)[0] == id {
-			m.initializedAgents.Delete(key)
-		}
-		return true
-	})
-	m.initializedTopics.Range(func(key, _ any) bool {
-		if key.([3]string)[0] == id {
-			m.initializedTopics.Delete(key)
-		}
-		return true
-	})
+	m.dropLiveCountersLocked(id)
 	if m.sealed == nil {
 		m.sealed = make(map[string][]workerCounterSeries)
 	}
 	m.sealed[id] = rows
-	delete(m.counterRunIDs, id)
 	return cloneWorkerCounters(rows), nil
 }
 
@@ -218,16 +164,9 @@ func mergeWorkerCounterProjection(baseline, computed []workerCounterSeries) []wo
 	return result
 }
 
-func (m *controllerMetrics) restoreSealedCounters(id string, rows []workerCounterSeries) {
+// Caller holds persistMu and has committed the retired summary to disk.
+func (m *eventCounters) releaseSealedCounters(id string) {
 	m.lifecycleMu.Lock()
-	defer m.lifecycleMu.Unlock()
-	if m.sealed == nil {
-		m.sealed = make(map[string][]workerCounterSeries)
-	}
-	m.sealed[id] = cloneWorkerCounters(rows)
-}
-func (m *controllerMetrics) sealedRunCounters(id string) []workerCounterSeries {
-	m.lifecycleMu.Lock()
-	defer m.lifecycleMu.Unlock()
-	return cloneWorkerCounters(m.sealed[id])
+	delete(m.sealed, id)
+	m.lifecycleMu.Unlock()
 }

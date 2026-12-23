@@ -890,3 +890,78 @@ test('disabled Agent topology hides its Peers and edges without removing source 
  assert.deepEqual(plain(hidden.nodes),[nodes[1]]);assert.equal(hidden.edges.length,0);assert.equal(nodes.length,2);
  const restored=api.topologyData(nodes,edges,[{id:'a'},{id:'b'}]);assert.equal(restored.nodes.length,2);assert.equal(restored.edges.length,1);
 });
+
+test('live metrics keep sender, receiver and population scopes independent', () => {
+  const elements = new Map();
+  const api = context({$: selector => {
+    if (!elements.has(selector)) elements.set(selector, {textContent:"", parentElement:{}});
+    return elements.get(selector);
+  }});
+  for (const name of ["rememberAgents", "renderRuns", "renderAgents", "renderEvents", "renderTopology"]) api[name] = () => {};
+  const text = key => elements.get("#" + key).textContent;
+  const row = (group, counts) => ({group, metrics:{runId:"r", definition:"session-window-v1", ...counts}});
+  const snapshot = {
+    agents:[{id:"a",state:"online",capacity:10,activeNodes:3}], generatedAt:"2026-12-22T08:00:00Z",
+    experiments:[{id:"r",state:"running"}],
+    nodes:[["p","source"],["x","left"],["y","left"],["z","right"],["old","left"]].map(([id,group]) => ({...peer(id),group,runId:id === "old" ? "other":"r"})),
+    edges:[["x","y"],["y","x"],["x","p"],["p","z"],["old","p"]].map(([source,target])=>({source,target,protocol:"transport"})),
+    metrics:{runId:"r",definition:"session-window-v1",published:2,delivered:3,measurementIncomplete:true,peerGroups:[
+      row("source",{published:2,finalizedPublications:2}), row("left",{published:0,delivered:1,deliveryWindows:["10s"],measurementIncomplete:true,duplicateSamples:1,averageDuplicates:2,duplicates:2,
+        latencySamples:1,p95LatencyMs:17,averageLatencyMs:17,deliveryRatioAvailable:true,reachability:0.25,
+        deliveryRatioUpperBound:0.5,unknownDeliveries:1,eligibleDeliveries:1,expectedDeliveries:4,
+        bandwidth:{sentBytes:2048,receivedBytes:0,sessions:1,finalizedSessions:1}}),
+      row("right",{delivered:2}), row("",{delivered:0}), row("x & <y>",{delivered:0})]},
+  };
+  const original = JSON.stringify(snapshot);
+  api.state.snapshot = snapshot;
+  api.render(snapshot);
+  assert.equal(text("peerMetric"), "5");
+  assert.equal(text("eventTotalsMetric"), "Published: 2 · Delivered: 3");
+  assert.doesNotMatch(text("measurementProgress"), /Published by this group/);
+  assert.match(text("observationMetric"), /Incomplete evidence/);
+  const selector = elements.get("#livePeerGroup");
+  assert.match(selector.innerHTML,/Unknown group/);
+  assert.match(selector.innerHTML,/x &amp; &lt;y&gt;/);
+  api.selectLivePeerGroup("g:left");
+  assert.equal(text("agentMetric"), "1 / 1");
+  assert.equal(text("peerMetric"), "2");
+  assert.equal(text("connectionMetric"), "Transport links: 2");
+  assert.equal(text("eventTotalsMetric"), "Published: 0 · Delivered: 1");
+  assert.equal(text("reachMetric"), "25%–50%");
+  assert.match(text("measurementProgress"), /^Windows: 10s · Published by this group · Mature: 0 · Pending: 0/);
+  assert.match(text("measurementNote"), /completed windows evaluated for its receivers/);
+  assert.match(text("observationMetric"), /Incomplete evidence/);
+  assert.equal(text("latencyMetric"), "17 ms");
+  assert.equal(text("duplicateMetric"), "2");
+  assert.equal(text("bandwidthSendTotal"), "Total sent: 2 KiB");
+  api.selectLivePeerGroup("g:right");
+  assert.equal(text("eventTotalsMetric"), "Published: 0 · Delivered: 2");
+  assert.match(text("measurementProgress"), /^Windows: N\/A · Published by this group/);
+  api.selectLivePeerGroup("g:source");
+  assert.doesNotMatch(text("observationMetric"), /Incomplete evidence/);
+  assert.equal(text("eventTotalsMetric"), "Published: 2 · Delivered: 0");
+  assert.match(text("measurementProgress"), /Published by this group · Mature: 2 · Pending: 0/);
+  assert.equal(text("reachMetric"), "N/A");
+  assert.equal(text("bandwidthSendTotal"), "Total sent: N/A");
+  assert.equal(JSON.stringify(snapshot), original);
+  api.state.topology.enabled=false;
+  const compact = {...snapshot, topology:{included:false,total:5,ready:4,peerGroups:[
+    {runId:"other", group:"left",total:3,ready:3}, {runId:"r",group:"left",total:2,ready:1,starting:1}]},
+    nodes:[],edges:[]};
+  api.state.snapshot=compact;
+  api.selectLivePeerGroup("g:left");
+  assert.equal(text("peerMetric"), "1");
+  assert.equal(text("connectionMetric"), "Transport links: N/A · Overview off");
+  assert.equal(text("reachMetric"), "25%–50%");
+  api.render({...compact,metrics:{runId:"r",published:99}});
+  assert.equal(text("eventTotalsMetric"), "Published: N/A · Delivered: N/A");
+  assert.match(text("measurementProgress"), /Published by this group · Mature: N\/A · Pending: N\/A/);
+  assert.equal(text("reachMetric"), "N/A");
+  assert.doesNotMatch(text("observationMetric"), /Incomplete evidence/);
+  assert.equal(selector.value, "g:left");
+  api.render({...compact,experiments:[{id:"r2",state:"running"}],metrics:{runId:"r2",published:3}});
+  assert.equal(selector.value, "");
+  assert.equal(selector.disabled, true);
+  assert.equal(text("eventTotalsMetric"), "Published: 3 · Delivered: 0");
+  assert.equal(text("peerMetric"), "4");
+});

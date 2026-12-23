@@ -20,6 +20,17 @@ import (
 	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 )
 
+func TestAgentControlExpiresIdleConnectionsBeforeAgent(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir()}, nil)
+	transport, ok := s.client.Transport.(*http.Transport)
+	if !ok || transport == http.DefaultTransport {
+		t.Fatal("Agent control must have its own connection pool")
+	}
+	if transport.IdleConnTimeout <= 0 || transport.IdleConnTimeout >= model.AgentAPIIdleTimeout {
+		t.Fatalf("control idle timeout %s, Agent idle timeout %s", transport.IdleConnTimeout, model.AgentAPIIdleTimeout)
+	}
+}
+
 func TestOperationContinueRecordsFailuresAndAttemptsRemainingNodes(t *testing.T) {
 	for _, action := range []string{"publish", "leave"} {
 		for _, parallel := range []bool{false, true} {
@@ -56,7 +67,7 @@ func TestOperationContinueRecordsFailuresAndAttemptsRemainingNodes(t *testing.T)
 					t.Fatalf("events = %+v", server.state.events)
 				}
 				event := server.state.events[0]
-				if event.Type != "phase-operation-failed" || event.NodeID != "node-a" || event.RunID != "run" || event.Fields["action"] != action || event.Fields["job"] != "job-1" {
+				if event.Type != "phase-operation-failed" || event.NodeID != "node-a" || event.Group != "workers" || event.RunID != "run" || event.Fields["action"] != action || event.Fields["job"] != "job-1" {
 					t.Fatalf("failure event = %+v", event)
 				}
 				data, err := os.ReadFile(filepath.Join(server.config.DataDir, currentRunsDirectory, "run", "events.jsonl"))

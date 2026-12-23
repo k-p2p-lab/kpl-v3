@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, NamedTuple
 
-VERSION = "1.1.1-nas"
+VERSION = "1.1.2-nas"
 CLOCK_BASIS = "controller-offset-v1"
 RESULT_FILES = ("control_summary.csv", "duplicate_candidates.csv.gz", "hop_quality.csv",
                 "hop_timing.csv", "message_summary.csv", "path_status_summary.csv",
@@ -1329,6 +1329,9 @@ def calculate_message(ex: Extractor, key, peer_map, peer_conflicts, group_map):
         if duplicate_index % 64 == 0:
             check_worker_stop()
         dr=dict(dr0)
+        # Anonymous raw copies can return to the publisher without a local flag.
+        if dr["node"] == publisher:
+            continue
         first=rec.get(dr["node"])
         if args.group is not None and (first is None or first["grp"]!=args.group):
             continue
@@ -1625,7 +1628,7 @@ def summarize(ex: Extractor, out: Path):
             "snapshot_ratio":"diagnostic hop / snapshot shortest hop on matching publisher-receiver pairs; not a temporal shortest-path guarantee",
             "rpc_send":"local outbound queue acceptance callback, NOT stream-write completion",
             "rpc_pairing":"same topic + wire message ID + directed endpoints; only unique endpoint callbacks; no global RPC identity",
-            "duplicates":"sender first-tree hop+1 is only a candidate extension, not an observed duplicate packet hop count",
+            "duplicates":"exclude local copies and the identified publisher. Sender first-tree hop+1 is a candidate extension only.",
             "percentiles":"exact nearest-rank; no random sampling",
             "reachability":"NOT computed: no fabricated population denominator or session-window reimplementation",
             "quantities_not_recorded":"per-message true write completion, pure queue dwell, validation duration, or physical link delay cannot be extracted from absent fields"

@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -19,6 +21,7 @@ import (
 
 type workerCreateIPCTestInput struct {
 	Call    workerAgentCall
+	Owner   model.Agent
 	Timeout time.Duration
 }
 type workerCreateIPCTestProof struct {
@@ -44,7 +47,17 @@ func TestControllerCreateIPCWorkerHelper(t *testing.T) {
 				defer cancel()
 			}
 			var node model.Node
-			err := client.callAgent(callCtx, request.Call.BaseURL, request.Call.Method, request.Call.Path, request.Call.Input, &node)
+			var err error
+			if method == "create-on-agent" {
+				var create model.CreateNodeRequest
+				if err := json.Unmarshal(request.Call.Input, &create); err != nil {
+					return nil, err
+				}
+				s := &Server{worker: client, logger: slog.Default(), state: &state{agents: map[string]model.Agent{request.Owner.ID: request.Owner}}}
+				node, err = s.createOnAgent(callCtx, request.Owner, create)
+			} else {
+				err = client.callAgent(callCtx, request.Call.BaseURL, request.Call.Method, request.Call.Path, request.Call.Input, &node)
+			}
 			var transport *workerCallTransportError
 			return workerCreateIPCTestProof{Node: node, Failure: encodeWorkerError(err), Transport: errors.As(err, &transport)}, nil
 		}, nil
@@ -53,6 +66,59 @@ func TestControllerCreateIPCWorkerHelper(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Exit(0)
+}
+
+func startCreateIPCWorker(ctx context.Context, runID string, parent workerproc.Handler) (*workerproc.Process, error) {
+	return workerproc.Start(ctx, "controller-create-test", map[string]string{"runId": runID}, parent, workerproc.Options{Command: func(string) *exec.Cmd {
+		return exec.Command(os.Args[0], "-test.run=^TestControllerCreateIPCWorkerHelper$", "--", "create-ipc-helper")
+	}, Stdout: io.Discard, Stderr: io.Discard})
+}
+
+func TestWorkerCreateInterruptedHTTPReplay(t *testing.T) {
+	for _, mode := range []string{"lost", "truncated", "server error", "malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newBrokerCreateFixture(t, func(f *brokerCreateFixture, w http.ResponseWriter, _ *http.Request, req model.CreateNodeRequest) {
+				if f.calls.Load() == 1 {
+					switch mode {
+					case "server error":
+						http.Error(w, "unexpected EOF", http.StatusBadGateway)
+					case "malformed":
+						_, _ = w.Write([]byte("invalid"))
+					case "lost":
+						f.publishCreatedHeartbeat(t, req)
+						dropCreateResponse(t, w)
+					case "truncated":
+						w.WriteHeader(http.StatusCreated)
+						_, _ = w.Write([]byte(`{"id":`))
+					}
+					return
+				}
+				writeJSON(w, http.StatusCreated, model.Node{ID: req.ID, RunID: req.RunID, AgentID: f.owner.ID,
+					Group: req.Group, Generation: req.Generation, State: model.NodeReady})
+			})
+			process, err := startCreateIPCWorker(t.Context(), f.b.runID, f.b.handle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer process.Close()
+			var proof workerCreateIPCTestProof
+			if err := process.Call(t.Context(), "create-on-agent", workerCreateIPCTestInput{Call: f.call, Owner: f.owner}, &proof); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "server error" || mode == "malformed" {
+				if f.calls.Load() != 1 || proof.Failure == nil || proof.Failure.Kind != "uncertain" {
+					t.Fatalf("non-transport failure replayed or lost: calls=%d failure=%+v", f.calls.Load(), proof.Failure)
+				}
+				return
+			}
+			if proof.Failure != nil || proof.Node.ID != f.request.ID || f.calls.Load() != 2 {
+				t.Fatalf("interrupted creation: calls=%d failure=%+v", f.calls.Load(), proof.Failure)
+			}
+			if !bytes.Equal(<-f.bodies, <-f.bodies) {
+				t.Fatal("create replay changed the request")
+			}
+		})
+	}
 }
 
 func TestWorkerCreateIPCDeadlinePreservesSingleAdmissionAndReplay(t *testing.T) {
@@ -82,9 +148,7 @@ func TestWorkerCreateIPCDeadlinePreservesSingleAdmissionAndReplay(t *testing.T) 
 				}
 				return value, err
 			}
-			process, err := workerproc.Start(t.Context(), "controller-create-test", map[string]string{"runId": f.b.runID}, parent, workerproc.Options{Command: func(string) *exec.Cmd {
-				return exec.Command(os.Args[0], "-test.run=^TestControllerCreateIPCWorkerHelper$", "--", "create-ipc-helper")
-			}, Stdout: io.Discard, Stderr: io.Discard})
+			process, err := startCreateIPCWorker(t.Context(), f.b.runID, parent)
 			if err != nil {
 				release()
 				t.Fatal(err)

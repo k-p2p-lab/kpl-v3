@@ -171,7 +171,8 @@ func dhtOptions(config model.KademliaConfig) ([]dht.Option, error) {
 	} else if config.BootstrapSource == "none" {
 		options = append(options, dht.BootstrapPeers())
 	}
-	if config.Datastore != "" {
+	// A configured provider manager installs its shared datastore in newDHT.
+	if config.Datastore != "" && (config.ProviderStore == nil || config.ProviderStore.Mode == "null") {
 		options = append(options, dht.Datastore(kademliaDatastore(config.Datastore)))
 	}
 	return options, nil
@@ -198,9 +199,7 @@ func (s *Server) newDHT(ctx context.Context) (*dht.IpfsDHT, error) {
 	}
 	if config.BootstrapSource == "controller" {
 		options = append(options, dht.BootstrapPeersFunc(func() []corepeer.AddrInfo {
-			queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			nodes, err := s.fetchBootstrap(queryCtx)
+			nodes, err := s.fetchBootstrap(ctx)
 			if err != nil {
 				return nil
 			}

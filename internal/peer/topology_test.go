@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,6 +86,108 @@ func topologyTestHTTP(t *testing.T, ctx context.Context, s *Server, request mode
 	w := httptest.NewRecorder()
 	s.handler().ServeHTTP(w, r)
 	return w
+}
+
+// A lost response after success must not give the same plan another
+// opportunity to establish a link lost before apply.
+func TestTopologyDuplicatePrepareReturnsSameReceiptAfterLinkLoss(t *testing.T) {
+	s, neighbor := newTopologyTestServer(t, "a"), newTopologyTestServer(t, "b")
+	original := s.host
+	var dials atomic.Int32
+	s.host = &topologyConnectHookHost{Host: original, connect: func(ctx context.Context, info corepeer.AddrInfo) error {
+		dials.Add(1)
+		return original.Connect(ctx, info)
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	request := topologyTestRequest(s, "prepare", neighbor)
+	first := topologyTestHTTP(t, ctx, s, request)
+	if first.Code != http.StatusOK {
+		t.Fatal(first.Body.String())
+	}
+	if err := original.Network().ClosePeer(neighbor.host.ID()); err != nil {
+		t.Fatal(err)
+	}
+	for slices.Contains(s.pubsub.ListPeers(request.Topic), neighbor.host.ID()) {
+		select {
+		case <-ctx.Done():
+			t.Fatal("dropped transport is still present")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	again := topologyTestHTTP(t, ctx, s, request)
+	if first.Code != again.Code || first.Body.String() != again.Body.String() || dials.Load() != 1 {
+		t.Fatalf("prepare replay repeated transport work: calls=%d status=%d body=%s", dials.Load(), again.Code, again.Body)
+	}
+	request.Stage = "apply"
+	if reply := topologyTestHTTP(t, ctx, s, request); reply.Code == http.StatusOK || s.meshFrozen.Load() || dials.Load() != 1 {
+		t.Fatalf("apply did not recheck current eligibility: calls=%d reply=%d", dials.Load(), reply.Code)
+	}
+}
+
+func TestTopologyFreezeWaitsForPendingPreparation(t *testing.T) {
+	s, neighbor := newTopologyTestServer(t, "a"), newTopologyTestServer(t, "b")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	original := s.host
+	entered, release := make(chan struct{}), make(chan struct{})
+	var dials atomic.Int32
+	s.host = &topologyConnectHookHost{Host: original, connect: func(ctx context.Context, info corepeer.AddrInfo) error {
+		if dials.Add(1) == 1 {
+			close(entered)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+		}
+		return original.Connect(ctx, info)
+	}}
+	request := topologyTestRequest(s, "prepare", neighbor)
+	out := make(chan *httptest.ResponseRecorder, 2)
+	go func() { out <- topologyTestHTTP(t, ctx, s, request) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go func() { out <- topologyTestHTTP(t, ctx, s, request) }()
+	freeze := func(ctx context.Context) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mesh-freeze", strings.NewReader(`{"runId":"run","generation":2}`)).WithContext(ctx)
+		req.Header.Set("X-KPL-Node-ID", s.config.Node.ID)
+		s.handleMeshFreeze(rec, req)
+		return rec.Code
+	}
+	short, stop := context.WithTimeout(ctx, 70*time.Millisecond)
+	defer stop()
+	if status := freeze(short); status != http.StatusGatewayTimeout || s.meshFrozen.Load() {
+		t.Errorf("standalone freeze did not time out behind pending dial: %d", status)
+	}
+	close(release)
+	for range 2 {
+		select {
+		case w := <-out:
+			if w.Code != http.StatusOK {
+				t.Fatal(w.Body.String())
+			}
+		case <-ctx.Done():
+			t.Fatal("pending prepare or replay did not complete")
+		}
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("overlapping requests dialed %d times", dials.Load())
+	}
+	if status := freeze(ctx); status != http.StatusOK || !s.meshFrozen.Load() {
+		t.Fatalf("standalone freeze failed: %d", status)
+	}
+	if err := original.Network().ClosePeer(neighbor.host.ID()); err != nil {
+		t.Fatal(err)
+	}
+	_ = topologyTestHTTP(t, ctx, s, request)
+	if dials.Load() != 1 {
+		t.Fatal("a duplicate command redialed after freeze")
+	}
 }
 
 func TestTopologyHTTPPreparesAppliesAndRetriesDisconnectedPlan(t *testing.T) {
@@ -270,7 +373,7 @@ func TestTopologyCanceledPreparationCannotBeApplied(t *testing.T) {
 	cancel()
 	w := topologyTestHTTP(t, ctx, s, request)
 	s.topology.gate.release()
-	if w.Code != http.StatusServiceUnavailable || s.topology.prepared != nil {
+	if w.Code != http.StatusServiceUnavailable || s.topology.plan != nil {
 		t.Fatalf("canceled prepare accepted: %d %s", w.Code, w.Body)
 	}
 	// The peer is connected, but never joins the requested topic. Its readiness
@@ -279,8 +382,8 @@ func TestTopologyCanceledPreparationCannotBeApplied(t *testing.T) {
 	ctx, cancel = context.WithTimeout(t.Context(), 60*time.Millisecond)
 	defer cancel()
 	w = topologyTestHTTP(t, ctx, s, request)
-	if w.Code != http.StatusGatewayTimeout || s.topology.prepared != nil {
-		t.Fatalf("failed preparation persisted: %d %s", w.Code, w.Body)
+	if w.Code != http.StatusGatewayTimeout || s.topology.plan == nil || !errors.Is(s.topology.plan.prepareErr, context.DeadlineExceeded) {
+		t.Fatalf("missing failed preparation outcome: %d %s", w.Code, w.Body)
 	}
 	request.Stage = "apply"
 	w = topologyTestHTTP(t, t.Context(), s, request)
@@ -296,10 +399,10 @@ func TestTopologyPreparedPlanCannotChangeUnderSameID(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("empty plan prepare: %d %s", w.Code, w.Body)
 	}
-	before := slices.Clone(s.topology.prepared.neighbors)
+	before := slices.Clone(s.topology.plan.neighbors)
 	request.Topic = "changed-topic"
 	w = topologyTestHTTP(t, t.Context(), s, request)
-	if w.Code != http.StatusConflict || !slices.Equal(before, s.topology.prepared.neighbors) {
+	if w.Code != http.StatusConflict || !slices.Equal(before, s.topology.plan.neighbors) {
 		t.Fatalf("same plan ID was replaced: %d %s", w.Code, w.Body)
 	}
 }
@@ -326,7 +429,7 @@ func TestTopologyCanceledAcknowledgementRecoversOnlyConfirmedApplication(t *test
 				s.topology.lifetime = ctx
 			}
 			for range 2 {
-				s.recoverTopologyApplication(request, s.topology.prepared, nil)
+				s.recoverTopologyApplication(request, s.topology.plan, nil)
 			}
 			count := 0
 			for len(s.telemetry.events) > 0 {
@@ -339,10 +442,10 @@ func TestTopologyCanceledAcknowledgementRecoversOnlyConfirmedApplication(t *test
 				}
 			}
 			if state == "applied" {
-				if count != 1 || !s.topology.prepared.applied || !s.meshFrozen.Load() {
+				if count != 1 || !s.topology.plan.applied || !s.meshFrozen.Load() {
 					t.Fatal("confirmed lost acknowledgement was not recovered exactly once")
 				}
-			} else if count != 0 || s.topology.prepared.applied {
+			} else if count != 0 || s.topology.plan.applied {
 				t.Fatal("unconfirmed or post-shutdown application was reported")
 			}
 		})

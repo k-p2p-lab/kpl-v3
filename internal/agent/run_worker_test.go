@@ -66,6 +66,36 @@ func workerControllerFixture(t *testing.T, s *Server) {
 	s.config.ControllerURL = controller.URL
 }
 
+func TestStartingPeerReservationVisibleDuringWorkerLaunch(t *testing.T) {
+	s, log := newContainerTestServer(t, map[string]string{"HANG": "wait"})
+	workerControllerFixture(t, s)
+	req := model.CreateNodeRequest{ID: "peer", RunID: "launch", Group: "workers"}
+	s.config.RunWorkerFactory = func(ctx context.Context, config RunWorkerConfig, broker workerproc.Handler) (*workerproc.Process, error) {
+		// Admission reserves capacity before any worker can own topology.
+		w := httptest.NewRecorder()
+		s.handleStatus(w, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+		var h model.AgentHeartbeat
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &h) != nil || h.Agent.ActiveNodes != 1 || len(h.Nodes) != 1 ||
+			h.Nodes[0].ID != req.ID || h.Nodes[0].State != model.NodeStarting || !h.Nodes[0].OverlayObservedAt.IsZero() {
+			t.Errorf("status during launch: %d %s", w.Code, w.Body)
+		}
+		if nodes, err := s.nodesWithContext(ctx); err != nil || len(nodes) != 1 || nodes[0].ID != req.ID {
+			t.Errorf("nodes during launch: %d %v", len(nodes), err)
+		}
+		if err := s.heartbeat(ctx); err != nil {
+			t.Errorf("heartbeat during launch: %v", err)
+		}
+		return agentRunProcessFactory()(ctx, config, broker)
+	}
+	if _, err := s.createNode(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	waitDockerCall(t, log, "wait")
+	if response := drainAgentRunForTest(t, s, req.RunID); response.Code != http.StatusNoContent {
+		t.Fatalf("drain after launch: %d %s", response.Code, response.Body)
+	}
+}
+
 func TestRunProcessOwnsHeavyStateAndResetsBetweenRuns(t *testing.T) {
 	s, dockerLog := newContainerTestServer(t, map[string]string{"HANG": "wait"})
 	s.config.RunWorkerFactory = agentRunProcessFactory()
@@ -338,6 +368,9 @@ func TestRunProcessPeerControlUsesOnlyParentCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if idle := worker.transport.IdleConnTimeout; idle <= 0 || idle >= model.PeerAPIIdleTimeout {
+		t.Errorf("worker reuses idle connections for %s, Peer closes them after %s", idle, model.PeerAPIIdleTimeout)
+	}
 	var page runWorkerSnapshots
 	if err := worker.process.Call(t.Context(), "node.snapshots", "", &page); err != nil {
 		t.Fatal(err)
@@ -379,7 +412,7 @@ func TestRunProcessSupervisorRecoveryRetainsFailedIntents(t *testing.T) {
 	settings := map[string]string{"FAIL": "rm"}
 	s, dockerLog := newContainerTestServer(t, settings)
 	s.config.RunWorkerFactory = agentRunProcessFactory()
-	proc := &process{workerEpoch: "saved-epoch", node: model.Node{ID: "orphan", RunID: "old-run", AgentID: s.config.ID, State: model.NodeStarting, StartedAt: time.Now().UTC(), Metadata: map[string]string{"runtime": "docker"}}}
+	proc := &process{workerEpoch: "saved-epoch", node: model.Node{ID: "orphan", RunID: "old-run", Group: "receivers", AgentID: s.config.ID, State: model.NodeStarting, StartedAt: time.Now().UTC(), Metadata: map[string]string{"runtime": "docker"}}}
 	if _, err := s.beginPeerIntent(proc, proc.node); err != nil {
 		t.Fatal(err)
 	}
@@ -425,6 +458,10 @@ func TestRunProcessSupervisorRecoveryRetainsFailedIntents(t *testing.T) {
 	s.eventsMu.Unlock()
 	if pending != 1 {
 		t.Fatalf("recovery lost final termination evidence: %d", pending)
+	}
+	events, err := s.spool.loadPrefix()
+	if err != nil || len(events) != 1 || events[0].Group != "receivers" {
+		t.Fatalf("recovery lost the terminated peer's group: %v %v", events, err)
 	}
 	if err := s.recoverPeerIntents(ctx); err != nil {
 		t.Fatal(err)

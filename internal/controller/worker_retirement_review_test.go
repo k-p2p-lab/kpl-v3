@@ -47,30 +47,12 @@ func retirementReviewBaseline(s *Server, ids []string) error {
 			return fmt.Errorf("persistent Controller retained runtime state: %v", counts)
 		}
 	}
-	retired := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		retired[id] = true
-	}
-	var initialized string
-	s.state.metrics.initializedAgents.Range(func(key, _ any) bool {
-		if retired[key.([2]string)[0]] {
-			initialized = "Agent counter initialization"
-			return false
-		}
-		return true
-	})
-	s.state.metrics.initializedTopics.Range(func(key, _ any) bool {
-		if retired[key.([3]string)[0]] {
-			initialized = "topic counter initialization"
-			return false
-		}
-		return true
-	})
-	if initialized != "" {
-		return fmt.Errorf("retired Run retained %s", initialized)
-	}
 	s.state.metrics.lifecycleMu.Lock()
 	for _, id := range ids {
+		if _, exists := s.state.metrics.counterRuns[id]; exists {
+			s.state.metrics.lifecycleMu.Unlock()
+			return fmt.Errorf("retired Run %s retained live counter initialization", id)
+		}
 		if _, exists := s.state.metrics.sealed[id]; exists {
 			s.state.metrics.lifecycleMu.Unlock()
 			return fmt.Errorf("retired Run %s retained its disk-backed counters in RAM", id)

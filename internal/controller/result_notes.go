@@ -45,10 +45,6 @@ func (note resultNote) summary() *resultNoteSummary {
 	return &resultNoteSummary{Preview: string(preview), UpdatedAt: note.UpdatedAt}
 }
 
-func readResultNote(root *os.Root, id string) (resultNote, error) {
-	return readScopedNote(root, id, false)
-}
-
 func emptyResultNote(id string, group bool) resultNote {
 	note := resultNote{Revision: "0"}
 	if group {

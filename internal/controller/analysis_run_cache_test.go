@@ -235,3 +235,34 @@ func TestBatchRunCacheCanceledPublicationKeepsCompletedPayload(t *testing.T) {
 		t.Fatal("canceled cache publication retained Run pins")
 	}
 }
+
+func TestBatchInputsExcludeResultListDetails(t *testing.T) {
+	s, analysis := batchRunCacheFixture(t)
+	if err := s.saveBatchRunAnalysisCache(t.Context(), analysis); err != nil {
+		t.Fatal(err)
+	}
+	batchFixture(t, s, "cache-batch", "failed-run", "failed", 2, 2, 0)
+	for _, id := range []string{"cache-run", "failed-run"} {
+		putNote(t, s, id, "displayed in the saved results list", "0")
+	}
+	members, err := s.allBatchMembers(t.Context(), "cache-batch")
+	if err != nil || len(members) != 2 {
+		t.Fatalf("members=%d err=%v", len(members), err)
+	}
+	for _, member := range members {
+		if member.Note != nil || member.Storage != nil || member.SourceBytes != nil {
+			t.Errorf("%s carries list details into batch input: preview=%t storage=%t source bytes=%t",
+				member.ID, member.Note != nil, member.Storage != nil, member.SourceBytes != nil)
+		}
+		if member.ID == "cache-run" {
+			snapshot, hit, err := s.captureBatchRunAnalysisCache(t.Context(), member)
+			if err != nil || !hit {
+				t.Fatalf("note edit invalidated the cache: hit=%v err=%v", hit, err)
+			}
+			defer snapshot.close()
+			if describeWorkerSnapshot(snapshot).Result.Note != nil {
+				t.Error("cached Run sent note preview to analysis worker")
+			}
+		}
+	}
+}

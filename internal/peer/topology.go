@@ -20,17 +20,19 @@ import (
 type topologyCommandState struct {
 	gate     publicationGate
 	lifetime context.Context
-	prepared *preparedTopology
+	plan     *topologyPlan
 }
 
-type preparedTopology struct {
-	id        string
-	topic     string
-	neighbors []string
-	applied   bool
+type topologyPlan struct {
+	id            string
+	topic         string
+	neighbors     []string
+	prepareErr    error
+	prepareFrozen bool
+	applied       bool
 }
 
-func (p *preparedTopology) matches(request model.TopologyRequest, neighbors []string) bool {
+func (p *topologyPlan) matches(request model.TopologyRequest, neighbors []string) bool {
 	return p != nil && p.id == request.TopologyID && p.topic == request.Topic && slices.Equal(p.neighbors, neighbors)
 }
 
@@ -111,13 +113,24 @@ func (s *Server) executeTopology(ctx context.Context, request model.TopologyRequ
 		return response, err
 	}
 	defer s.topology.gate.release()
-	previous := s.topology.prepared
+	previous := s.topology.plan
 	if previous != nil && !previous.matches(request, response.Neighbors) && (previous.id == request.TopologyID || previous.applied) {
 		return response, fmt.Errorf("topology command conflicts with the existing plan")
 	}
+	// A retry can arrive after a lost acknowledgment or while the original
+	// handler is still running. The gate serializes both commands. Reuse
+	// the completed prepare result even if a transport has since disappeared.
+	if request.Stage == "prepare" && previous.matches(request, response.Neighbors) {
+		response.Frozen = previous.prepareFrozen
+		return response, previous.prepareErr
+	}
 	if request.Stage == "apply" {
-		if !previous.matches(request, response.Neighbors) {
+		if !previous.matches(request, response.Neighbors) || previous.prepareErr != nil {
 			return response, fmt.Errorf("topology apply requires a successful prepare for the same plan")
+		}
+		if previous.applied {
+			response.Frozen = true
+			return response, nil
 		}
 		if err := s.pubsub.SetMeshAndFreeze(ctx, request.Topic, ids); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -127,36 +140,32 @@ func (s *Server) executeTopology(ctx context.Context, request model.TopologyRequ
 		}
 		response.Frozen = true
 		s.recordMeshFrozen()
-		if !previous.applied {
-			previous.applied = true
-			s.recordTopologyApplied(request, response.Neighbors, false)
-		}
+		previous.applied = true
+		s.recordTopologyApplied(request, response.Neighbors, false)
 		return response, nil
 	}
-	// Retain just one prepared plan. A failed new prepare cannot leave that
-	// command eligible for apply, and an applied plan cannot be replaced.
-	if previous == nil || !previous.applied {
-		s.topology.prepared = nil
-	}
-	err := s.pubsub.ValidateMeshPlan(ctx, request.Topic, ids)
+	var err error
+	response.Frozen, err = s.prepareTopology(ctx, request.Topic, ids, infos)
+	s.topology.plan = &topologyPlan{id: request.TopologyID, topic: request.Topic, neighbors: slices.Clone(response.Neighbors),
+		prepareFrozen: response.Frozen, prepareErr: err}
+	return response, err
+}
+
+// All connection attempts, retries and subscription waits end before this
+// function returns and releases the gate to apply or a standalone freeze.
+func (s *Server) prepareTopology(ctx context.Context, topic string, ids []peer.ID, infos []peer.AddrInfo) (bool, error) {
+	err := s.pubsub.ValidateMeshPlan(ctx, topic, ids)
 	if errors.Is(err, pubsub.ErrMeshPlanNotReady) {
 		if err = s.connectTopologyPeers(ctx, infos); err != nil {
-			return response, err
+			return false, err
 		}
-		err = s.waitTopologyReady(ctx, request.Topic, ids, infos)
+		err = s.waitTopologyReady(ctx, topic, ids, infos)
 	}
 	if err != nil {
-		return response, err
+		return false, err
 	}
 	snapshot, err := s.pubsub.MeshFreezeSnapshot(ctx)
-	if err != nil {
-		return response, err
-	}
-	response.Frozen = snapshot.Frozen
-	if previous == nil || !previous.applied {
-		s.topology.prepared = &preparedTopology{id: request.TopologyID, topic: request.Topic, neighbors: slices.Clone(response.Neighbors)}
-	}
-	return response, nil
+	return snapshot.Frozen, err
 }
 
 func (s *Server) connectTopologyPeers(ctx context.Context, infos []peer.AddrInfo) error {
@@ -236,7 +245,7 @@ func (s *Server) waitTopologyReady(ctx context.Context, topic string, peers []pe
 // the mesh. Confirm only the resulting state; retain the caller's original
 // error. The Peer lifetime bounds this recovery even when the request is gone.
 // The topology gate is held by the caller.
-func (s *Server) recoverTopologyApplication(request model.TopologyRequest, plan *preparedTopology, neighbors []string) {
+func (s *Server) recoverTopologyApplication(request model.TopologyRequest, plan *topologyPlan, neighbors []string) {
 	if s.topology.lifetime == nil || plan.applied {
 		return
 	}

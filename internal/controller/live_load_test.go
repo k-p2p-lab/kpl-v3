@@ -80,7 +80,7 @@ func TestLiveWindowRetentionAcrossThousandReceivers(t *testing.T) {
 	if !reflect.DeepEqual(metrics, want) || metrics.EligibleDeliveries != 1000 {
 		t.Fatal("live counts changed")
 	}
-	if _, histograms := live.livePrometheusSummary("run", now); !reflect.DeepEqual(histograms, propagationHistograms(samples)) {
+	if _, histograms, _ := live.livePrometheusSummary("run", now); !reflect.DeepEqual(histograms, propagationHistograms(samples)) {
 		t.Fatal("histograms changed")
 	}
 	if len(live.messages) != 1 || len(live.messages[messageMetricKey{"topic", "message"}].deliveries) != 0 || len(live.window.receipts[messageMetricKey{"topic", "message"}]) != 1000 {

@@ -65,6 +65,15 @@ func TestResearchGraphGoldenPathAndDisconnected(t *testing.T) {
 	if _, err := calculateGraph(context.Background(), raw); err == nil {
 		t.Fatal("invalid edge accepted")
 	}
+	raw.Nodes = nil
+	observation := analysisObservation{Graphs: []analysisGraph{raw}}
+	if err := enrichAnalysisObservation(context.Background(), &observation, &analysisGraphCache{}); err == nil {
+		t.Fatal("edge without any nodes reached group partitioning")
+	}
+	observation.Graphs[0].Edges = nil
+	if err := enrichAnalysisObservation(context.Background(), &observation, &analysisGraphCache{}); err != nil {
+		t.Fatalf("empty graph: %v", err)
+	}
 }
 func TestResearchFirstReceiptClockBasis(t *testing.T) {
 	const corrected = "controller-offset-v1"

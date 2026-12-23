@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,13 +39,15 @@ type messageMetric struct {
 // Never acquire dataMu while holding state.mu or state.persistMu.
 // Deleting a result releases its index.
 type runMetricAccumulator struct {
-	dataMu                           sync.RWMutex
-	compactWindow                    bool
-	research                         *researchAccumulator
-	seen                             map[string]struct{} // Legacy, unsequenced event IDs only.
-	sequences                        map[measurementSessionKey]sequenceRanges
-	messages                         map[messageMetricKey]*messageMetric
-	control                          map[gossipSubControlKey]*model.GossipSubControlMetric
+	dataMu        sync.RWMutex
+	compactWindow bool
+	research      *researchAccumulator
+	seen          map[string]struct{} // Legacy, unsequenced event IDs only.
+	sequences     map[measurementSessionKey]sequenceRanges
+	messages      map[messageMetricKey]*messageMetric
+	control       controlTotals
+	nodeGroupIndex
+	byNode                           map[string]*nodeMetricCounts
 	published, delivered, duplicates int
 	window                           sessionWindowAccumulator
 	bandwidth                        bandwidthAccumulator
@@ -54,6 +57,7 @@ type runMetricAccumulator struct {
 	revision         uint64
 	cachedRevision   uint64
 	cachedAt         time.Time
+	cachedDeadline   time.Time
 	cachedRun        string
 	cachedMetrics    model.Metrics
 	cachedHistograms map[propagationSeriesKey]*propagationHistogram
@@ -62,7 +66,7 @@ type runMetricAccumulator struct {
 func newRunMetricAccumulator() *runMetricAccumulator {
 	return &runMetricAccumulator{
 		seen: make(map[string]struct{}), messages: make(map[messageMetricKey]*messageMetric),
-		control:   make(map[gossipSubControlKey]*model.GossipSubControlMetric),
+		byNode:    make(map[string]*nodeMetricCounts),
 		sequences: make(map[measurementSessionKey]sequenceRanges),
 	}
 }
@@ -124,7 +128,7 @@ func (a *runMetricAccumulator) observe(event model.TraceEvent) bool {
 	return a.observeLocked(event)
 }
 
-func (a *runMetricAccumulator) observeLocked(event model.TraceEvent) bool {
+func (a *runMetricAccumulator) acceptEventLocked(event model.TraceEvent) bool {
 	if a.hasEventLocked(event) {
 		return false
 	}
@@ -136,59 +140,76 @@ func (a *runMetricAccumulator) observeLocked(event model.TraceEvent) bool {
 	} else if id := eventIdentity(event); id != "" {
 		a.seen[id] = struct{}{}
 	}
+	return true
+}
+
+func (a *runMetricAccumulator) observeLocked(event model.TraceEvent) bool {
+	if !a.acceptEventLocked(event) {
+		return false
+	}
 	a.revision++
 	if a.research != nil {
 		a.research.observe(event)
+	} else {
+		a.observeNodeGroup(event.NodeID, event.Group)
+	}
+	node := a.byNode[event.NodeID]
+	if node == nil {
+		node = &nodeMetricCounts{}
+		a.byNode[event.NodeID] = node
 	}
 	wasWindow := a.window.enabled
 	a.window.observe(event)
 	if a.compactWindow && !wasWindow && a.window.enabled {
 		a.compactLegacyWindowIndex()
 	}
-	a.observeGossipSubControl(event)
-	if interval := a.bandwidth.observe(event); interval != nil && a.onBandwidth != nil {
-		a.onBandwidth(*interval)
-	}
-	if event.Type != "publish" && event.Type != "deliver" && event.Type != "duplicate" {
-		return true
-	}
-	if a.compactWindow && a.window.enabled {
-		switch event.Type {
-		case "publish":
-			if event.MessageID != "" {
-				key := messageMetricKey{event.Topic, event.MessageID}
-				if a.messages[key] != nil {
-					return true
-				}
-				a.messages[key] = &messageMetric{published: true}
+	a.observeGossipSubControl(event, node)
+	if event.Type == "bandwidth" {
+		rejected := a.bandwidth.rejected
+		if interval := a.bandwidth.observe(event); interval != nil {
+			node.samples++
+			if a.onBandwidth != nil {
+				a.onBandwidth(*interval)
 			}
-			a.published++
-		case "deliver":
-			a.delivered++
-		case "duplicate":
-			a.duplicates++
-		}
-		return true
-	}
-	var message *messageMetric
-	if event.MessageID != "" {
-		key := messageMetricKey{event.Topic, event.MessageID}
-		message = a.messages[key]
-		if message == nil {
-			message = &messageMetric{deliveries: make(map[string]deliveryMetric), duplicates: make(map[string]int)}
-			a.messages[key] = message
+		} else if a.bandwidth.rejected > rejected {
+			node.rejected++
+		} else {
+			node.superseded++
 		}
 	}
+	key := messageMetricKey{event.Topic, event.MessageID}
 	switch event.Type {
 	case "publish":
-		if message == nil {
-			a.published++
-			return true
-		}
-		if message.published {
+		if event.MessageID != "" && a.messages[key] != nil && a.messages[key].published {
 			return true
 		}
 		a.published++
+		node.published++
+	case "deliver":
+		a.delivered++
+		node.delivered++
+	case "duplicate":
+		a.duplicates++
+		node.duplicates++
+	default:
+		return true
+	}
+	if event.MessageID == "" {
+		return true
+	}
+	if a.compactWindow && a.window.enabled {
+		if event.Type == "publish" {
+			a.messages[key] = &messageMetric{published: true}
+		}
+		return true
+	}
+	message := a.messages[key]
+	if message == nil {
+		message = &messageMetric{deliveries: make(map[string]deliveryMetric), duplicates: make(map[string]int)}
+		a.messages[key] = message
+	}
+	switch event.Type {
+	case "publish":
 		message.published = true
 		message.publisher = event.NodeID
 		message.publishedAt = event.Timestamp
@@ -201,8 +222,7 @@ func (a *runMetricAccumulator) observeLocked(event model.TraceEvent) bool {
 			}
 		}
 	case "deliver":
-		a.delivered++
-		if message == nil || event.NodeID == "" {
+		if event.NodeID == "" {
 			return true
 		}
 		if local, _ := event.Fields["localDelivery"].(bool); local {
@@ -228,8 +248,7 @@ func (a *runMetricAccumulator) observeLocked(event model.TraceEvent) bool {
 			latencyUncertaintyMS: latencyUncertaintyMS,
 		}
 	case "duplicate":
-		a.duplicates++
-		if message != nil && event.NodeID != "" {
+		if local, _ := event.Fields["localDelivery"].(bool); !local && event.NodeID != "" {
 			message.duplicates[event.NodeID]++
 		}
 	}
@@ -299,18 +318,31 @@ func (a *runMetricAccumulator) summarize(runID string, asOf ...time.Time) (model
 func (a *runMetricAccumulator) liveSummary(runID string, now time.Time) model.Metrics {
 	a.summaryMu.Lock()
 	defer a.summaryMu.Unlock()
-	return a.liveSummaryLocked(runID, now)
+	a.dataMu.RLock()
+	defer a.dataMu.RUnlock()
+	return a.withCurrentRates(a.liveSummaryLocked(runID, now), now)
 }
 
 func (a *runMetricAccumulator) liveSummaryLocked(runID string, now time.Time) model.Metrics {
-	a.dataMu.RLock()
-	defer a.dataMu.RUnlock()
 	if !a.cachedAt.IsZero() && a.cachedRun == runID && !now.Before(a.cachedAt) &&
-		a.cachedRevision == a.revision && (now.Sub(a.cachedAt) < snapshotInterval || a.cachedMetrics.PendingPublications == 0) {
+		a.cachedRevision == a.revision && (a.cachedDeadline.IsZero() || now.Before(a.cachedDeadline)) {
 		return a.cachedMetrics
 	}
 	var samples []propagationSample
 	a.cachedMetrics, samples, _ = a.summarizeLocked(context.Background(), runID, now)
+	// A final report can follow a periodic one within the same second.
+	// Expire both the summary and its histograms at the first actual deadline.
+	a.cachedDeadline = time.Time{}
+	if a.cachedMetrics.PendingPublications > 0 {
+		for _, publication := range a.window.publications {
+			if !publication.valid || publication.local || !publication.deadline.After(now) {
+				continue
+			}
+			if a.cachedDeadline.IsZero() || publication.deadline.Before(a.cachedDeadline) {
+				a.cachedDeadline = publication.deadline
+			}
+		}
+	}
 	// Monitoring needs aggregate buckets, not another retained copy of every
 	// receipt. Exact sample exports are rebuilt from the preserved source logs.
 	a.cachedHistograms = propagationHistograms(samples)
@@ -331,49 +363,74 @@ func (a *runMetricAccumulator) summarizeLocked(ctx context.Context, runID string
 	var err error
 	var result model.Metrics
 	var samples []propagationSample
+	groups := a.metricGroups()
 	if a.window.enabled {
 		boundary := time.Now().UTC()
 		if len(asOf) > 0 {
 			boundary = asOf[0]
 		}
-		result, samples, err = a.window.summarizeContext(ctx, runID, boundary, a.published, a.delivered, a.duplicates)
+		result, samples, err = a.window.summarizeContext(ctx, runID, boundary, a.published, a.delivered, a.duplicates, groups)
 	} else {
-		result, samples, err = a.summarizeLegacyContext(ctx, runID)
+		result, samples, err = a.summarizeLegacyContext(ctx, runID, groups)
 	}
 	if err != nil {
 		return model.Metrics{}, nil, err
 	}
-	result.GossipSubControl = a.summarizeGossipSubControl()
+	result.GossipSubControl = a.control.summary()
 	result.Bandwidth = a.bandwidth.summarize()
+	groups.finish(&result)
 	return result, samples, ctx.Err()
 }
 
+// Order is shared by parsing, zero-series initialization and group summaries.
+var controlDirections = map[string]int{"send": 0, "recv": 1, "drop": 2}
+var controlTypes = map[string]int{"ihave": 0, "iwant": 1, "idontwant": 2, "graft": 3, "prune": 4}
+
 func gossipSubControlEvent(eventType string) (gossipSubControlKey, bool) {
-	for _, direction := range []string{"send", "recv", "drop"} {
-		for _, controlType := range []string{"ihave", "iwant", "idontwant", "graft", "prune"} {
-			if eventType == direction+"_"+controlType {
-				return gossipSubControlKey{direction: direction, controlType: controlType}, true
-			}
-		}
+	direction, kind, ok := strings.Cut(eventType, "_")
+	if !ok {
+		return gossipSubControlKey{}, false
 	}
-	return gossipSubControlKey{}, false
+	if _, ok := controlDirections[direction]; !ok {
+		return gossipSubControlKey{}, false
+	}
+	if _, ok := controlTypes[kind]; !ok {
+		return gossipSubControlKey{}, false
+	}
+	return gossipSubControlKey{direction: direction, controlType: kind}, true
 }
 
-func (a *runMetricAccumulator) observeGossipSubControl(event model.TraceEvent) {
+type controlTotals map[gossipSubControlKey]*model.GossipSubControlMetric
+
+func (m *controlTotals) add(key gossipSubControlKey, value model.GossipSubControlMetric) {
+	if *m == nil {
+		*m = make(controlTotals)
+	}
+	metric := (*m)[key]
+	if metric == nil {
+		metric = &model.GossipSubControlMetric{AgentID: key.agentID, Direction: key.direction, ControlType: key.controlType}
+		(*m)[key] = metric
+	}
+	metric.RPCs += value.RPCs
+	metric.Entries += value.Entries
+	metric.MessageIDs += value.MessageIDs
+	metric.PeerExchangeRecords += value.PeerExchangeRecords
+}
+
+func (a *runMetricAccumulator) observeGossipSubControl(event model.TraceEvent, node *nodeMetricCounts) {
 	key, ok := gossipSubControlEvent(event.Type)
 	if !ok {
 		return
 	}
 	key.agentID = event.AgentID
-	metric := a.control[key]
-	if metric == nil {
-		metric = &model.GossipSubControlMetric{AgentID: key.agentID, Direction: key.direction, ControlType: key.controlType}
-		a.control[key] = metric
+	value := model.GossipSubControlMetric{
+		RPCs:                1,
+		Entries:             nonnegativeEventCount(event.Fields, "controlEntries"),
+		MessageIDs:          nonnegativeEventCount(event.Fields, "messageIdCount"),
+		PeerExchangeRecords: nonnegativeEventCount(event.Fields, "peerExchangeCount"),
 	}
-	metric.RPCs++
-	metric.Entries += nonnegativeEventCount(event.Fields, "controlEntries")
-	metric.MessageIDs += nonnegativeEventCount(event.Fields, "messageIdCount")
-	metric.PeerExchangeRecords += nonnegativeEventCount(event.Fields, "peerExchangeCount")
+	a.control.add(key, value)
+	node.control.add(key, value)
 }
 
 func nonnegativeEventCount(fields map[string]any, key string) int {
@@ -384,37 +441,32 @@ func nonnegativeEventCount(fields map[string]any, key string) int {
 	return int(number)
 }
 
-func (a *runMetricAccumulator) summarizeGossipSubControl() []model.GossipSubControlMetric {
-	if len(a.control) == 0 {
+func (totals controlTotals) summary() []model.GossipSubControlMetric {
+	if len(totals) == 0 {
 		return nil
 	}
-	result := make([]model.GossipSubControlMetric, 0, len(a.control))
-	for _, metric := range a.control {
+	result := make([]model.GossipSubControlMetric, 0, len(totals))
+	for _, metric := range totals {
 		result = append(result, *metric)
 	}
-	directionOrder := map[string]int{"send": 0, "recv": 1, "drop": 2}
-	typeOrder := map[string]int{"ihave": 0, "iwant": 1, "idontwant": 2, "graft": 3, "prune": 4}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].AgentID != result[j].AgentID {
 			return result[i].AgentID < result[j].AgentID
 		}
-		if directionOrder[result[i].Direction] != directionOrder[result[j].Direction] {
-			return directionOrder[result[i].Direction] < directionOrder[result[j].Direction]
+		if controlDirections[result[i].Direction] != controlDirections[result[j].Direction] {
+			return controlDirections[result[i].Direction] < controlDirections[result[j].Direction]
 		}
-		return typeOrder[result[i].ControlType] < typeOrder[result[j].ControlType]
+		return controlTypes[result[i].ControlType] < controlTypes[result[j].ControlType]
 	})
 	return result
 }
 
-func (a *runMetricAccumulator) summarizeLegacy(runID string) (model.Metrics, []propagationSample) {
-	metrics, samples, _ := a.summarizeLegacyContext(context.Background(), runID)
-	return metrics, samples
-}
-func (a *runMetricAccumulator) summarizeLegacyContext(ctx context.Context, runID string) (model.Metrics, []propagationSample, error) {
-	result := model.Metrics{Definition: "dispatch-cohort-v1", RunID: runID, Published: a.published, Delivered: a.delivered, Duplicates: a.duplicates}
-	latencies := make([]float64, 0)
-	samples := make([]propagationSample, 0)
-	knownPublications := 0
+func (a *runMetricAccumulator) summarizeLegacyContext(ctx context.Context, runID string, groups metricGroups) (model.Metrics, []propagationSample, error) {
+	result := deliverySummary{Metrics: model.Metrics{Definition: "dispatch-cohort-v1", RunID: runID, Published: a.published, Delivered: a.delivered, Duplicates: a.duplicates, UnscopedPublications: a.published}}
+	for _, group := range groups.byName {
+		group.UnscopedPublications = group.Published
+	}
+	var samples []propagationSample
 	for key, message := range a.messages {
 		if err := ctx.Err(); err != nil {
 			return model.Metrics{}, nil, err
@@ -422,49 +474,51 @@ func (a *runMetricAccumulator) summarizeLegacyContext(ctx context.Context, runID
 		if !message.published || message.targets == nil {
 			continue
 		}
-		knownPublications++
-		result.ExpectedDeliveries += len(message.targets)
+		result.UnscopedPublications--
+		if sender := groups.byNode[message.publisher]; sender != nil {
+			sender.UnscopedPublications--
+		}
 		for receiver := range message.targets {
 			if err := ctx.Err(); err != nil {
 				return model.Metrics{}, nil, err
 			}
+			group := groups.byNode[receiver]
+			if group == nil {
+				// A legacy dispatch target can be known only from graph snapshots.
+				group = groups.group(groups.names[receiver])
+			}
 			delivery, exists := message.deliveries[receiver]
-			if !exists || receiver == message.publisher {
-				continue
+			received := exists && receiver != message.publisher
+			duplicates := message.duplicates[receiver]
+			result.legacyPair(received, delivery, duplicates)
+			if group != nil {
+				group.legacyPair(received, delivery, duplicates)
 			}
-			result.EligibleDeliveries++
-			result.EligibleDuplicates += message.duplicates[receiver]
-			if delivery.latencyAvailable {
-				latency := delivery.latencyMS
-				if latency < 0 || math.IsNaN(latency) || math.IsInf(latency, 0) {
-					result.InvalidLatencySamples++
-					continue
-				}
-				latencies = append(latencies, latency)
-				samples = append(samples, propagationSample{key: propagationSeriesKey{delivery.agentID, key.topic}, seconds: latency / 1000, nodeID: receiver})
+			if received && delivery.validLatency() {
+				samples = append(samples, propagationSample{key: propagationSeriesKey{delivery.agentID, key.topic}, seconds: delivery.latencyMS / 1000, nodeID: receiver})
 			}
 		}
 	}
-	result.UnscopedPublications = result.Published - knownPublications
-	result.DeliveryRatioAvailable = result.ExpectedDeliveries > 0
-	if result.DeliveryRatioAvailable {
-		result.Reachability = float64(result.EligibleDeliveries) / float64(result.ExpectedDeliveries)
+	result.finishDelivery()
+	return result.Metrics, samples, ctx.Err()
+}
+
+func (d deliveryMetric) validLatency() bool {
+	return d.latencyAvailable && d.latencyMS >= 0 && !math.IsNaN(d.latencyMS) && !math.IsInf(d.latencyMS, 0)
+}
+
+func (s *deliverySummary) legacyPair(received bool, delivery deliveryMetric, duplicates int) {
+	s.ExpectedDeliveries++
+	if !received {
+		return
 	}
-	result.DuplicateSamples = result.EligibleDeliveries
-	if result.DuplicateSamples > 0 {
-		result.AverageDuplicates = float64(result.EligibleDuplicates) / float64(result.DuplicateSamples)
+	s.EligibleDeliveries++
+	s.EligibleDuplicates += duplicates
+	if delivery.validLatency() {
+		s.latencies = append(s.latencies, delivery.latencyMS)
+	} else if delivery.latencyAvailable {
+		s.InvalidLatencySamples++
 	}
-	result.LatencySamples = len(latencies)
-	if len(latencies) > 0 {
-		sort.Float64s(latencies)
-		// Samples are finite and nonnegative. Update the mean directly so
-		// their sum cannot overflow an otherwise JSON-encodable result.
-		for i, latency := range latencies {
-			result.AverageLatencyMS += (latency - result.AverageLatencyMS) / float64(i+1)
-		}
-		result.P95LatencyMS = latencies[int(math.Ceil(0.95*float64(len(latencies))))-1]
-	}
-	return result, samples, ctx.Err()
 }
 
 // Rebuild the identical metrics from a pinned events.jsonl prefix in a result

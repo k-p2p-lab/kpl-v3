@@ -143,12 +143,13 @@ func (s *Server) ensureRunWorker(ctx context.Context, runID string) (*agentRunWo
 		}
 	}
 	workerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	transport := &http.Transport{MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second}
+	transport := &http.Transport{MaxIdleConns: 100}
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
 	}
 	w := &agentRunWorker{runID: runID, ready: make(chan struct{}), cancel: cancel, transport: transport}
 	w.transport.Proxy = nil
+	w.transport.IdleConnTimeout = model.PeerControlIdleTimeout
 	if s.runWorkers == nil {
 		s.runWorkers = make(map[string]*agentRunWorker)
 	}
@@ -305,13 +306,10 @@ func (s *Server) runWorkerControl(ctx context.Context, proc *process, action str
 	if err := w.call(ctx, "peer.control", runWorkerControl{NodeID: id, Action: action, Body: body}, &reply); err != nil {
 		return err
 	}
-	s.applyRunWorkerNode(proc, epoch, reply.Node)
 	if reply.Error != "" {
-		if reply.Status == http.StatusServiceUnavailable || reply.Status == http.StatusGatewayTimeout {
-			return &topologyPeerResponseError{statusCode: reply.Status, status: http.StatusText(reply.Status), message: reply.Error}
-		}
-		return errors.New(reply.Error)
+		return &topologyPeerResponseError{statusCode: reply.Status, message: reply.Error}
 	}
+	s.applyRunWorkerNode(proc, epoch, reply.Node)
 	if output != nil && len(reply.Result) > 0 {
 		return json.Unmarshal(reply.Result, output)
 	}
@@ -387,11 +385,17 @@ func (s *Server) runWorkerBroker(w *agentRunWorker) workerproc.Handler {
 		r.Header.Set("Authorization", "Bearer "+s.config.Token)
 		response, err := (&http.Client{Transport: w.transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(r)
 		if err != nil {
-			return runWorkerHTTPReply{Status: http.StatusServiceUnavailable, Body: []byte("Peer control transport is unavailable")}, nil
+			status := http.StatusServiceUnavailable
+			if request.Path == "/topology" {
+				status = topologyProxyErrorStatus(err)
+			}
+			return runWorkerHTTPReply{Status: status, Body: []byte("Peer control transport is unavailable")}, nil
 		}
 		defer response.Body.Close()
 		body, err := io.ReadAll(io.LimitReader(response.Body, limit))
-		if err != nil {
+		// A topology rejection is determined by its status. A truncated
+		// explanation must not turn a plan conflict into a retryable EOF.
+		if err != nil && (request.Path != "/topology" || response.StatusCode == http.StatusOK) {
 			return nil, err
 		}
 		s.mu.RLock()
@@ -598,11 +602,20 @@ func (s *Server) enrichRunWorkerNodes(ctx context.Context, nodes []model.Node) (
 		return nodes, nil
 	}
 	byRun := make(map[string][]model.Node)
+	s.mu.RLock()
 	for _, node := range nodes {
-		if node.State == model.NodeStarting || node.State == model.NodeReady {
-			byRun[node.RunID] = nil
+		if node.State == model.NodeStarting {
+			// A new reservation occupies capacity before its worker exists.
+			// It has no worker-owned topology to fetch until admission binds it.
+			if proc := s.processes[node.ID]; proc != nil && proc.node.RunID == node.RunID && proc.workerEpoch == "" {
+				continue
+			}
+		} else if node.State != model.NodeReady {
+			continue
 		}
+		byRun[node.RunID] = nil
 	}
+	s.mu.RUnlock()
 	for id := range byRun {
 		worker, err := s.runWorker(id)
 		if err != nil {

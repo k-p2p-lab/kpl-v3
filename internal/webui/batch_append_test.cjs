@@ -32,6 +32,18 @@ test('append previews 10 + 10 = 20 and submits the observed total to prevent dup
  assert.equal(f.added[0][1],10);assert.equal(f.el('#appendBatchDialog').open,false);
 });
 
+test('a queued close leaves the newly selected batch editable', () => {
+ const f=fixture(() => assert.fail('no submission expected'));
+ f.ui.open(group);
+ const dialog=f.el('#appendBatchDialog');
+ dialog.open=false;
+ f.ui.open({id:'next',expected:3});
+ dialog.emit('close');
+ f.count(1);
+ assert.equal(f.el('#confirmAppendBatch').disabled,false);
+ assert.match(f.el('#appendBatchSummary').textContent,/4 total runs/);
+});
+
 test('a one-Run group appends without replacing its completed first Run',async()=>{
  const calls=[];
  const f=fixture(async(path,options)=>{calls.push({path,options});return {id:'new-second',batchId:'single-group',iteration:2,repetitions:3};});

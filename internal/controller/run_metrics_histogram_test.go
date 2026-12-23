@@ -103,7 +103,7 @@ func TestPropagationHistogramsPreserveSeriesAndWindowEvidence(t *testing.T) {
 	if len(accepted) != 1 {
 		t.Fatalf("late continuity recovery lost its receipt: %d samples", len(accepted))
 	}
-	_, cached := a.livePrometheusSummary("run", now)
+	_, cached, _ := a.livePrometheusSummary("run", now)
 	if !reflect.DeepEqual(cached, referencePropagationHistograms(accepted)) {
 		t.Fatal("cached monitoring histogram changed after late evidence")
 	}

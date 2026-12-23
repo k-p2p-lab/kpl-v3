@@ -15,6 +15,13 @@ import (
 // telemetry or touching the archive mount.
 const workerSummaryLimit = 16 << 20
 
+func (summary runWorkerSummary) persist(root *os.Root) error {
+	if bw := summary.Metrics.Bandwidth; bw != nil && bw.CurrentRates != nil {
+		summary.Metrics = bandwidthTotals(summary.Metrics)
+	}
+	return writeAnalysisJSON(root, workerSummaryFile, summary)
+}
+
 func (s *state) readWorkerSummary(id string) (runWorkerSummary, error) {
 	if !validResultID(id) {
 		return runWorkerSummary{}, errors.New("invalid summary Run identity")
@@ -50,19 +57,11 @@ func readWorkerSummaryRoot(root *os.Root, id string) (runWorkerSummary, error) {
 		return summary, errors.New("persisted summary Run identity mismatch")
 	}
 	for _, row := range summary.Counters {
-		labels := 4
-		switch row.Family {
-		case "events", "controlRPCs", "controlEntries", "controlMessageIDs", "controlPXRecords":
-		case "messageBytes":
-			labels = 5
-		case "operationFailures":
-			labels = 3
-		case "droppedEvents":
-			labels = 2
-		default:
+		family, ok := eventCounterFamilies[row.Family]
+		if !ok {
 			return summary, errors.New("unknown persisted counter family")
 		}
-		if len(row.Labels) != labels || row.Labels[0] != id || row.Value < 0 {
+		if len(row.Labels) != len(family.labels) || row.Labels[0] != id || row.Value < 0 {
 			return summary, errors.New("persisted counter identity mismatch")
 		}
 	}
@@ -147,17 +146,4 @@ func (s *state) visitWorkerSummaries(visit func(runWorkerSummary) error) error {
 		}
 	}
 	return s.walkWorkerSummaries(skip, visit)
-}
-
-// Caller holds persistMu. The immutable summary has already been synced by
-// writeAnalysisJSON; only the redundant RAM memo is discarded.
-func (s *state) releaseRetiredSummary(id string) {
-	s.mu.Lock()
-	if summary, ok := s.workerSummaries[id]; ok && summary.Retired {
-		delete(s.workerSummaries, id)
-	}
-	s.mu.Unlock()
-	s.metrics.lifecycleMu.Lock()
-	delete(s.metrics.sealed, id)
-	s.metrics.lifecycleMu.Unlock()
 }

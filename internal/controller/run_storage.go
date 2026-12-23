@@ -244,7 +244,7 @@ func (file resultFile) close() {
 	}
 }
 func (file resultFile) hasRemote() bool {
-	if file.remote != nil {
+	if file.remote != nil && file.file == nil {
 		return true
 	}
 	for _, part := range file.parts {
@@ -287,7 +287,7 @@ func (reader joinedResultReader) ReadAt(data []byte, offset int64) (int, error) 
 	return read, nil
 }
 func (file *resultFile) resolveRemote(root *os.Root) error {
-	if file.remote != nil {
+	if file.remote != nil && file.file == nil {
 		opened, err := openResultFile(root, file.remote.Object)
 		if err != nil {
 			return err
@@ -296,8 +296,9 @@ func (file *resultFile) resolveRemote(root *os.Root) error {
 			opened.close()
 			return errors.New("archived file size changed")
 		}
+		// The journal revision uses the manifest object identity, even after
+		// opening its backing file. The local mount inode can vary by reader.
 		file.file, file.info = opened.file, opened.info
-		file.remote = nil
 	}
 	for i := range file.parts {
 		if err := file.parts[i].resolveRemote(root); err != nil {

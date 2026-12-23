@@ -143,7 +143,6 @@ func TestTopicPeerChecksRespectDeadlineWhileRouterIsBusy(t *testing.T) {
 	}{
 		{"readiness", 5 * time.Second, func(ctx context.Context) error { return s.waitPublishReady(ctx, "topic-a") }},
 		{"status", 20 * time.Millisecond, func(ctx context.Context) error { return s.reportStatus(ctx, model.NodeReady, "") }},
-		{"discovery", 20 * time.Millisecond, func(ctx context.Context) error { s.connectDiscoveryRound(ctx); return ctx.Err() }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			checkCtx, stop := context.WithTimeout(ctx, test.wait)
@@ -198,7 +197,7 @@ func TestControllerPubSubDiscoveryUsesExactTopicAndSameRun(t *testing.T) {
 		if r.URL.Path != "/api/v1/discovery" || r.URL.Query().Get("runId") != "run-a" || r.URL.Query().Get("topic") != "topic" || r.URL.Query().Get("requesterNodeId") != "local" {
 			t.Errorf("discovery request escaped scope: %s", r.URL)
 		}
-		json.NewEncoder(w).Encode([]bootstrapNode{{NodeID: "remote", PeerID: remote.ID().String(), Addresses: []string{"/ip4/10.0.0.2/tcp/4001"}, Subscribed: true}})
+		json.NewEncoder(w).Encode([]bootstrapNode{{NodeID: "remote", PeerID: remote.ID().String(), Addresses: []string{"/ip4/10.0.0.2/tcp/4001"}}})
 	}))
 	defer registry.Close()
 	server := &Server{host: h, config: model.PeerProcessConfig{Node: model.Node{ID: "local", RunID: "run-a"}, ControllerURL: registry.URL}}

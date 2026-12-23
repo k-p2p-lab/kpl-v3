@@ -812,10 +812,12 @@ func (s *Server) hasPreparedResultArchive(id string) bool {
 }
 
 func (s *Server) readSavedResult(runs *os.Root, id string) (savedResult, error) {
-	return s.readSavedResultContext(context.Background(), runs, id)
+	return s.readSavedResultContext(context.Background(), runs, id, true)
 }
 
-func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id string) (savedResult, error) {
+// Only the Saved results list needs a note preview, storage status and byte
+// count. Batch members also travel to analysis workers and saved artifacts.
+func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id string, forList bool) (savedResult, error) {
 	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
 		return savedResult{}, err
 	}
@@ -833,16 +835,19 @@ func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id s
 	var sourceRevision string
 	var noteFile resultFile
 	var noteErr error
-	var storage runArchiveStatus
+	var storage *runArchiveStatus
 	if err == nil {
-		var sizeErr error
-		sourceBytes, sizeErr = resultSourceBytes(root)
 		sourceRevision, _ = sourceRevisionAt(root, id)
-		storage = resultStorageStatus(root, id)
-		if sizeErr != nil {
-			s.logger.Warn("stat saved result sources", "run", id, "error", sizeErr)
+		if forList {
+			var sizeErr error
+			sourceBytes, sizeErr = resultSourceBytes(root)
+			if sizeErr != nil {
+				s.logger.Warn("stat saved result sources", "run", id, "error", sizeErr)
+			}
+			status := resultStorageStatus(root, id)
+			storage = &status
+			noteFile, noteErr = openResultFile(root, resultNoteFile)
 		}
-		noteFile, noteErr = openResultFile(root, resultNoteFile)
 		file, err = openResultFile(root, "experiment.json")
 		_ = root.Close()
 	}
@@ -867,7 +872,7 @@ func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id s
 	result.SourceBytes = sourceBytes
 	result.SourceRevision = sourceRevision
 	result.Note = note.summary()
-	result.Storage = &storage
+	result.Storage = storage
 	return result, err
 }
 

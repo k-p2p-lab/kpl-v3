@@ -185,16 +185,62 @@
       points = [];
     let end = 0;
     for (const b of bins) {
-      const x = (Date.parse(b.at) - origin) / 1000;
+      const elapsedMs = Date.parse(b.at) - origin;
+      const x = elapsedMs / 1000;
       if (x > end) points.push({ x: end, y: 0 }, { x, y: 0 });
       points.push({ x, y: (b.values[key] || 0) / width });
-      end = x + width;
+      end = (elapsedMs + width * 1000) / 1000;
     }
     if (points.length) points.push({ x: end, y: points.at(-1).y });
     return points;
   }
   function receiverGroupLabel(group) {
     return group.group ? `Group: ${group.group}` : "Unknown Group";
+  }
+  // Each field comes from evidence at its own endpoint. In particular a
+  // receiver's path can cross other groups on its way from the publisher.
+  function selectPeerGroup(a, group) {
+    if (group == null) return a;
+    const series = a.groupSeries?.find(item => item.group === group);
+    if (!series) return null;
+    const r = a.research || {};
+    const receiver = r.receiverGroups?.find(item => item.group === group);
+    const metrics = a.metrics?.peerGroups?.find(item => item.group === group)?.metrics;
+    return {
+      version: a.version, analysisId: a.analysisId, analysisVersion: a.analysisVersion,
+      result: a.result, asOf: a.asOf, timeOrigin: a.timeOrigin, peerGroup: group,
+      metrics: metrics || {},
+      timeline: series.timeline || [], binSeconds: series.binSeconds,
+      bandwidthTimeline: series.bandwidthTimeline || [], bandwidthBinSeconds: series.bandwidthBinSeconds,
+      latencyCDF: receiver?.latencyCDF || [], latencyHistogram: receiver?.latencyHistogram || [],
+      // Only observation and score rows use the empty name for the Run total.
+      observations: (a.observations || []).map(o => ({
+        at: o.at, groups: group ? o.groups.filter(g => g.group === group) : [],
+      })),
+      scoreTimeline: Array.isArray(a.scoreTimeline)
+        ? a.scoreTimeline.filter(g => group && g.group === group) : undefined,
+      research: {
+        originMethod: r.originMethod, originWindowSeconds: r.originWindowSeconds,
+        populationBasis: r.populationBasis, definition: r.definition,
+        ...receiver, messages: [],
+        controls: series.controls || [], controlBinSeconds: series.controlBinSeconds,
+        degreeDistribution: series.degreeDistribution || [], degreeFit: series.degreeFit,
+        summary: { ...receiver?.summary, ...series.summary },
+      },
+    };
+  }
+  function runDistribution(analysis, key) {
+    const research = analysis.research;
+    const curve = research?.[key];
+    if (curve?.length) return curve;
+    // Only a measured zero can fill an empty curve. Raw events can include
+    // publisher returns, so use them only for older results without DRC.
+    if (research?.eligiblePopulation > 0 &&
+      ((key === "propagationCDF" && research.summary?.reachability?.average === 0) ||
+       (key === "duplicateCDF" && (research.summary?.drc?.average ?? analysis.metrics?.duplicates) === 0))) {
+      return [{ x: 0, y: 0 }];
+    }
+    return [];
   }
   function deliveryCharts(a) {
     const r = a.research || {}, charts = [];
@@ -211,7 +257,7 @@
         title,
         key.startsWith("hop") ? "Hop" : "Time since publication (s)",
         key === "duplicateCDF" ? "Copies / receiver population" : "Fraction",
-        [{ name: title, points: r[key] || [] }],
+        [{ name: title, points: runDistribution(a, key) }],
         {
           mode: key === "hopPDF" ? "bar" : "step",
           note: key.startsWith("hop")
@@ -225,8 +271,8 @@
       "Time since publication (s, log scale)",
       "Count / receiver population",
       [
-        { name: "First receivers", points: r.propagationCDF || [] },
-        { name: "Duplicates", points: r.duplicateCDF || [] },
+        { name: "First receivers", points: runDistribution(a, "propagationCDF") },
+        { name: "Duplicates", points: runDistribution(a, "duplicateCDF") },
       ],
       {
         logX: true,
@@ -273,8 +319,11 @@
           note: "One point per message; large sets are grouped into at most 360 points. FRT shading shows ±1 population SD within a message; grouped points show ±1 between-message sample SD. Eager/lazy counts are estimates; unknown_count reports unclassified receipts.",
         },
       );
-    const origins = r.overview?.originCounts || { eager: 0, lazy: 0, unknown: 0 };
-    for (const message of r.messages || [])
+    const origins = r.overview?.originCounts ? { ...r.overview.originCounts } : { eager: 0, lazy: 0, unknown: 0 };
+    const allMessages = r.messages || [];
+    const messages = r.localPublications ? allMessages.filter(m => !m.localPublication) : allMessages;
+    const localOnly = r.localPublications > 0 && r.localPublications === r.messageCount;
+    for (const message of messages)
       for (const node of message.nodes || [])
         origins[node.source in origins ? node.source : "unknown"]++;
     add(
@@ -285,7 +334,7 @@
       [
         {
           name: "Metadata classification",
-          points: ["eager", "lazy", "unknown"].map((key, x) => ({
+          points: localOnly || (a.peerGroup != null && !r.messageCount) ? [] : ["eager", "lazy", "unknown"].map((key, x) => ({
             x,
             y: origins[key],
           })),
@@ -297,44 +346,29 @@
         note: `${r.originMethod || "No inference metadata"}; ${r.originWindowSeconds || 5}s lookback. GRAFT and IHAVE→IWANT suggest an origin. Message IDs are matched when available; old logs use a time-window association. Unknown observations remain visible.`,
       },
     );
-    const messages = r.messages || [];
-    const timeCurves = messages.map((m) =>
-      cumulative(
-        (m.nodes || []).map((n) => n.seconds),
-        1,
-      ),
-    );
-    const hopCurves = messages.map((m) =>
-      cumulative(
-        (m.nodes || []).map((n) => n.hop),
-        1,
-      ),
-    );
-    for (const [id, title, curves, xLabel] of [
-      [
-        "mean-receivers-time",
-        "Mean receiver count over time",
-        r.overview ? [r.overview.receiversTime] : timeCurves,
-        "Time since publication (s)",
-      ],
-      ["mean-receivers-hop", "Mean receiver count over hop", r.overview ? [r.overview.receiversHop] : hopCurves, "Hop"],
-    ])
+    const empty = messages.length > 0 && messages.every(m => m.nodes?.length === 0);
+    function meanReceivers(field, overview) {
+      if (r.overview) return averageCurves([overview || []]);
+      if (empty) return [{ x: 0, y: 0 }];
+      return averageCurves(messages.map(m => cumulative((m.nodes || []).map(n => n[field]), 1)));
+    }
+    const receivers = [
+      ["time", meanReceivers("seconds", r.overview?.receiversTime), "Time since publication (s)"],
+      ["hop", meanReceivers("hop", r.overview?.receiversHop), "Hop"],
+    ];
+    for (const [id, points, xLabel] of receivers)
       add(
-        id,
-        title,
+        `mean-receivers-${id}`,
+        `Mean receiver count over ${id}`,
         xLabel,
         "Receivers / published message",
-        [{ name: "Equal message weight", points: averageCurves(curves) }],
+        [{ name: "Equal message weight", points }],
         {
           mode: "step",
-          note: "Includes messages with zero receipts. First receipt per node; publication is the time origin. Unresolved hops are excluded, not shifted to hop 0.",
+          note: "Includes remote publications with zero receipts. Local-only publications are excluded. The first receipt at each node uses publication as the time origin. Unresolved hops are excluded.",
         },
       );
-    for (const [id, curves, xLabel] of [
-      ["time", r.overview ? [r.overview.receiversTime] : timeCurves, "Time since publication (s)"],
-      ["hop", r.overview ? [r.overview.receiversHop] : hopCurves, "Hop"],
-    ]) {
-      const cumulative = averageCurves(curves);
+    for (const [id, cumulative, xLabel] of receivers) {
       let previous = 0;
       add(
         `mean-receivers-${id}-increments`,
@@ -370,10 +404,11 @@
         (a.observations || []).flatMap((o) => o.groups.map((g) => g.group)),
       ),
     ].sort();
-    if (!groups.length) groups.push("");
+    if (!groups.length) groups.push(a.peerGroup ?? "");
+    const selected = a.peerGroup == null ? null : receiverGroupLabel({ group: a.peerGroup });
     add("graph-node_count", labels.node_count, "Elapsed time (s)", labels.node_count,
       ["gossipsub", "kademlia", "transport"].flatMap(protocol => groups.map(group => ({
-        name: `${categoryLabels[protocol]} · ${group || "All Peers"}`,
+        name: `${categoryLabels[protocol]} · ${selected || group || "All Peers"}`,
         points: graphPoints(a, protocol, group, "node_count"),
       }))), {
         category: "common",
@@ -393,8 +428,8 @@
         ["kademlia", "Kademlia"],
         ["transport", "Transport"],
       ]) {
-        const series = (globalOnly ? [""] : groups).map((group) => ({
-          name: `${protocolLabel} · ${group || "All Peers"}`,
+        const series = (globalOnly && !selected ? [""] : groups).map((group) => ({
+          name: `${protocolLabel} · ${selected || group || "All Peers"}`,
           points: graphPoints(a, protocol, group, key),
         }));
         const populated = series.filter((s) => s.points.some((p) => finite(p.y)));
@@ -412,7 +447,7 @@
             note:
               key === "average_degree_excluding_leaves"
                 ? "v2 definition retained: sum of ALL degrees / count of nodes with degree > 1. Zero denominator is N/A."
-                : "Fresh, undirected unique-neighbor graph. Includes isolates. Unreachable/self pairs excluded from distances; see connected pair fraction. Missing historical edges yield N/A; no topology is invented.",
+                : (selected && globalOnly ? "Only edges with both endpoints in this group are included. " : "") + "Fresh, undirected unique-neighbor graph. Includes isolates. Unreachable/self pairs excluded from distances; see connected pair fraction. Missing historical edges yield N/A; no topology is invented.",
           },
         );
       }
@@ -466,8 +501,9 @@
     );
     const delivery = deliveryCharts(a);
     const receiverGroups = r.receiverGroups || [];
+    const scope = selected || "All Peers";
     for (const chart of delivery) {
-      chart.series = chart.series.map(series => ({ ...series, name: chart.series.length === 1 ? "All Peers" : `All Peers · ${series.name}` }));
+      chart.series = chart.series.map(series => ({ ...series, name: chart.series.length === 1 ? scope : `${scope} · ${series.name}` }));
       if (receiverGroups.length) {
         chart.groupedBars = chart.mode === "bar";
         chart.note += " Group series classify receiving peers; ratios use each group's own eligible population. Only messages with an eligible receiver or recorded receipt/duplicate in that group contribute. Cross-group paths retain their full hop count. Unknown Group means missing or conflicting group metadata.";
@@ -544,7 +580,7 @@
         "Recorded count",
         ["send", "recv", "drop"].map((direction, i) => ({
           name: direction,
-          points: ["ihave", "iwant", "idontwant", "graft", "prune"].map(
+          points: selected && !controls.length ? [] : ["ihave", "iwant", "idontwant", "graft", "prune"].map(
             (type, x) => ({
               x: x + (i - 1) * 0.23,
               y: controls
@@ -563,7 +599,7 @@
     const origin = Date.parse(a.timeOrigin || a.observations?.[0]?.at),
       observed = (read) =>
         groups.map((group) => ({
-          name: group || "All peers",
+          name: selected || group || "All peers",
           points: (a.observations || []).map((o) => ({
             x: (Date.parse(o.at) - origin) / 1000,
             y: read(o.groups.find((g) => g.group === group) || {}),
@@ -596,7 +632,7 @@
         name: key,
         points: (a.observations || []).map((o) => ({
           x: (Date.parse(o.at) - origin) / 1000,
-          y: o.groups.find((g) => g.group === "")?.[key],
+          y: o.groups.find((g) => g.group === (a.peerGroup ?? ""))?.[key],
         })),
       })),
       { mode: "step", category: "common" },
@@ -637,11 +673,30 @@
         );
     return charts.map(formatChart);
   }
-  function messageCharts(a, index) {
-    const m = a.research?.messages?.[index];
+  function messageCharts(a, index, group = null) {
+    let m = a.research?.messages?.[index];
     if (!m) return [];
-    const nodes = m.nodes || [],
-      name = `${m.topic} · ${m.id}`,
+    const local = m.localPublication;
+    let nodes = m.nodes || [];
+    if (group !== null) {
+      const series = a.groupSeries?.find(s => s.group === group);
+      if (!series) return [];
+      const members = new Set(series.members || []);
+      const byID = new Map(nodes.map(n => [n.id, n]));
+      nodes = nodes.filter(n => members.has(n.id));
+      // Only the path drawing retains external ancestors. Never count them
+      // as additional receivers or recompute hops on a truncated path.
+      const paths = new Set();
+      for (const receiver of nodes) {
+        for (let n = receiver; n && !paths.has(n.id); n = byID.get(n.parent)) paths.add(n.id);
+      }
+      m = {
+        id: m.id, topic: m.topic, publisher: m.publisher,
+        nodes: [...paths].map(id => members.has(id) ? byID.get(id) : { ...byID.get(id), pathContext: true }),
+        duplicateTimeline: series.messageDuplicates?.[index] || [],
+      };
+    }
+    const name = `${m.topic} · ${m.id}${local ? " · Local only" : ""}`,
       source = `${a.result?.name || a.result?.id} · ${name}`;
     const series = (key, kind) => ({
       name: kind ? `Estimated ${kind}` : "All first receivers",
@@ -694,6 +749,7 @@
     ];
     return charts.map((c) => ({
       ...formatChart(c),
+      ...(group != null ? {peerGroup: group} : {}),
       category: "gossipsub",
       source,
       note: `${nodes.length} unique non-publisher receivers; ${nodes.filter((n) => !finite(n.hop)).length} unresolved paths, ${nodes.filter((n) => n.source === "unknown").length} unclassified origins. Eager/lazy colors are metadata estimates, not direct source measurements. Full IDs and membership are in analysis JSON.`,
@@ -702,6 +758,7 @@
   const exported = {
     categoryLabels,
     receiverGroupLabel,
+    selectPeerGroup,
     metricTitle,
     formatChart,
     labels,
@@ -712,6 +769,7 @@
     pdf,
     sampled,
     averageCurves,
+    runDistribution,
     graphPoints,
     messageSeries,
     controlPoints,

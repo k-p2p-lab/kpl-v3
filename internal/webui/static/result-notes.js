@@ -112,6 +112,7 @@
     async function open(result) {
       if (!result || dialog.open) return;
       generation++;
+      request?.abort();
       run = result;
       original = "";
       revision = "";
@@ -135,7 +136,15 @@
     reloadButton.addEventListener("click", () => { if (!busy) void load(loaded); });
     cancelButton.addEventListener("click", () => { if (busy !== "save") dialog.close(); });
     dialog.addEventListener("cancel", event => { if (busy === "save") event.preventDefault(); });
-    dialog.addEventListener("close", () => { generation++; request?.abort(); request = null; run = null; loaded = false; busy = ""; });
+    dialog.addEventListener("close", () => {
+      if (dialog.open) return;
+      generation++;
+      request?.abort();
+      request = null;
+      run = null;
+      loaded = false;
+      busy = "";
+    });
     document.defaultView?.addEventListener("beforeunload", event => {
       if (dialog.open && dirty()) { event.preventDefault(); event.returnValue = ""; }
     });

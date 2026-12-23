@@ -68,7 +68,12 @@
       <header class="metrics-header">
         <div class="metrics-heading">
           <h2 id="metricsHeading">Metrics</h2>
-          <p class="metrics-scope" id="messageMetricsScope" title="Message and bandwidth metrics refer to this run. Agent and Peer counts describe the cluster.">Run metrics: No run selected</p>
+          <label class="metric-peer-select" hidden>Peer group
+            <select id="livePeerGroup" aria-controls="metricCarousel" title="Count publications by sender and delivery outcomes by receiver. Agent capacity always covers the cluster.">
+              <option value="">All peers</option>
+            </select>
+          </label>
+          <p class="metrics-scope" id="messageMetricsScope" title="Message and bandwidth metrics follow the selected run and group. Agent counts cover the cluster.">Run metrics: No run selected</p>
         </div>
         <div class="metrics-navigation" role="group" aria-label="Metrics navigation">
           <span class="metrics-hint" id="metricsHint">Hover or select to explore</span>
@@ -92,7 +97,7 @@
         </article>
         <article class="metric-card" data-metric="peers" data-metric-group="cluster">
           <button class="metric-toggle" type="button" aria-expanded="false" aria-controls="metric-peers-details" aria-labelledby="metric-peers-label peerMetric">
-            <span class="metric-category">Cluster<span class="metric-index" aria-hidden="true">02</span></span>
+            <span class="metric-category"><span id="peerMetricScope">Cluster</span><span class="metric-index" aria-hidden="true">02</span></span>
             <span class="metric-label" id="metric-peers-label">Ready Peers</span>
             <strong id="peerMetric">0</strong>
             <span class="metric-caption" id="peerPopulationMetric">Topology: 0 · Starting: 0</span>
@@ -100,7 +105,7 @@
           </button>
           <div class="metric-detail" id="metric-peers-details" tabindex="0" role="region" aria-label="Ready Peers details" hidden>
             <p class="metric-stat" id="connectionMetric">Transport links: 0</p>
-            <p class="metric-description">Ready counts Peers whose reported state is ready. The topology total also includes Starting Peers; stopping, stopped, and failed Peers are excluded. Both counts cover the cluster, independent of the selected run. Transport links are observed relationships.</p>
+            <p class="metric-description">All peers shows the cluster. A group shows active Peers in the selected run. Ready excludes starting Peers. Stopping, stopped, failed and disabled-Agent Peers are hidden. Each observed transport link touching the group counts once, including links to other groups.</p>
           </div>
         </article>
         <article class="metric-card" data-metric="latency" data-metric-group="delivery">
@@ -518,7 +523,7 @@
         <div><p class="eyebrow">SAVED RESULT</p><h2 id="resultImagesHeading">Result Metrics</h2><p id="resultImagesName"></p><p id="resultImagesDate"></p></div>
         <button class="icon-button" id="closeResultImages" type="button" aria-label="Close result metrics" autofocus><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
       </header>
-      <p class="dialog-help">Analysis continues in the background. You can close this window.</p>
+      <p class="dialog-help">You can close this window without canceling a queued or running analysis.</p>
       <div class="result-images-feedback"><p id="resultImagesStatus" role="status" aria-live="polite"></p><button class="secondary-button" id="retryResultImages" type="button" hidden>Retry</button></div>
       <progress id="resultImagesProgress" max="100" aria-label="Log reading progress" hidden></progress>
       <div class="result-images-actions">
@@ -526,10 +531,14 @@
         <details class="action-menu" data-action-menu="result-analysis">
           <summary class="secondary-button">Analysis tools</summary>
           <div class="action-menu-items">
-            <a class="secondary-button" id="downloadResultAnalysis" hidden>Download analysis JSON</a>
+            <a class="secondary-button" id="downloadResultAnalysis" hidden>Download full analysis JSON</a>
             <button class="secondary-button" id="refreshResultImages" type="button" hidden title="Recompute analysis even when the source hash is unchanged">Reanalyze</button>
           </div>
         </details>
+      </div>
+      <div id="resultPeerScope" class="result-peer-scope" hidden>
+        <label>Peer Group<select id="resultPeerGroup" aria-controls="resultImagesGrid batchAnalysisSummary" aria-describedby="resultPeerCoverage"><option value="">All Peers</option></select></label>
+        <p class="dialog-help" id="resultPeerCoverage"></p>
       </div>
       <details id="researchTools" hidden>
         <summary>Advanced analysis <span class="disclosure-hint">Messages, repeated runs and v2 comparisons</span></summary>

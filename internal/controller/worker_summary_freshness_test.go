@@ -403,3 +403,37 @@ func TestArchivedCompleteSummaryRetagsWithoutNASReadOrExtraWorkerAfterRestart(t 
 	}
 	requireSummaryProjectionUnchanged(t, after, metadata)
 }
+
+func TestArchivedWorkerSummaryAcceptsReplayedJournalAndLocalTail(t *testing.T) {
+	f := newControllerWorkerFixture(t)
+	s := f.server
+	run, err := s.StartScenario(t.Context(), []byte("version: 4\nname: archived-replay\nphases:\n  - {action: join, group: workers, type: full, count: 2}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitWorkerRuns(t, s)
+	archiveTestRun(t, s, run.ID)
+	var first runWorkerSummary
+	for _, stage := range []string{"archived", "late-event"} {
+		if stage == "late-event" {
+			if err := s.state.appendEvents(model.EventBatch{Events: []model.TraceEvent{storageEvent(run.ID, stage)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.computeWorkerSummary(t.Context(), run.ID); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := s.state.readWorkerSummary(run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !summary.EventsComplete || !summary.Retired || len(s.state.workerSummaryDue(time.Now())) != 0 {
+			t.Errorf("%s: complete=%v retired=%v repeat=%v", stage, summary.EventsComplete, summary.Retired, s.state.workerSummaryDue(time.Now()))
+		}
+		if stage == "archived" {
+			first = summary
+		} else if summary.Cursor <= first.Cursor || summary.EventRevision == first.EventRevision {
+			t.Fatal("late local event did not advance the archived journal")
+		}
+	}
+}

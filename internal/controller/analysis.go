@@ -32,6 +32,7 @@ type analysisBin struct {
 }
 
 type resultAnalysis struct {
+	GroupSeries         []analysisGroupSeries `json:"groupSeries,omitempty"`
 	AnalysisVersion     int                   `json:"analysisVersion"`
 	Research            *researchAnalysis     `json:"research,omitempty"`
 	AnalysisID          string                `json:"analysisId,omitempty"`
@@ -171,10 +172,13 @@ func analyzeResultWithWorkers(ctx context.Context, snapshot *resultSnapshot, wor
 		LatencyCDF: []analysisPoint{}, LatencyHistogram: []analysisPoint{}, Timeline: []analysisBin{}, Observations: []analysisObservation{}}
 	accumulator := newRunMetricAccumulator()
 	accumulator.research = newResearchAccumulator()
+	var activity activityTimeline
 	var bandwidth bandwidthTimeline
-	accumulator.onBandwidth = bandwidth.add
-	bins := make(map[int64]analysisBin)
-	width := int64(1)
+	groups := newGroupTimelines(accumulator.membership())
+	accumulator.onBandwidth = func(interval bandwidthInterval) {
+		bandwidth.add(interval)
+		groups.source(interval.nodeID).bandwidth.add(interval)
+	}
 	stride := 1
 	var latestObservation analysisObservation
 	var scores scoreTimeline
@@ -191,52 +195,8 @@ func analyzeResultWithWorkers(ctx context.Context, snapshot *resultSnapshot, wor
 					result.UntimedEvents++
 					return nil
 				}
-				key := analysisBucket(event.Timestamp.Unix(), width)
-				bin := bins[key]
-				switch event.Type {
-				case "publish":
-					bin.Publish++
-				case "deliver":
-					bin.Deliver++
-				case "duplicate":
-					bin.Duplicate++
-				case "measurement_start":
-					bin.Start++
-				case "measurement_stop":
-					bin.Stop++
-				default:
-					control, ok := gossipSubControlEvent(event.Type)
-					if !ok {
-						return nil
-					}
-					switch control.direction {
-					case "send":
-						bin.Send++
-					case "recv":
-						bin.Recv++
-					case "drop":
-						bin.Drop++
-					}
-				}
-				bins[key] = bin
-				for len(bins) > 360 {
-					width *= 2
-					merged := make(map[int64]analysisBin)
-					for at, value := range bins {
-						key := analysisBucket(at, width)
-						sum := merged[key]
-						sum.Publish += value.Publish
-						sum.Deliver += value.Deliver
-						sum.Duplicate += value.Duplicate
-						sum.Start += value.Start
-						sum.Stop += value.Stop
-						sum.Send += value.Send
-						sum.Recv += value.Recv
-						sum.Drop += value.Drop
-						merged[key] = sum
-					}
-					bins = merged
-				}
+				activity.observe(event)
+				groups.observe(event)
 				return nil
 			})
 			if err != nil {
@@ -264,7 +224,9 @@ func analyzeResultWithWorkers(ctx context.Context, snapshot *resultSnapshot, wor
 					for i := 0; i < len(result.Observations); i += 2 {
 						result.Observations[i/2] = result.Observations[i]
 					}
-					result.Observations = result.Observations[:(len(result.Observations)+1)/2]
+					kept := (len(result.Observations) + 1) / 2
+					clear(result.Observations[kept:])
+					result.Observations = result.Observations[:kept]
 					stride *= 2
 				}
 				return nil
@@ -306,21 +268,29 @@ func analyzeResultWithWorkers(ctx context.Context, snapshot *resultSnapshot, wor
 		values = append(values, sample.seconds*1000)
 	}
 	result.LatencyCDF, result.LatencyHistogram = analysisDistribution(values)
-	result.BinSeconds = width
-	for at, bin := range bins {
-		bin.At = time.Unix(at, 0).UTC()
-		result.Timeline = append(result.Timeline, bin)
-	}
-	sort.Slice(result.Timeline, func(i, j int) bool { return result.Timeline[i].At.Before(result.Timeline[j].At) })
+	result.Timeline, result.BinSeconds = activity.result()
 	sort.Slice(result.Observations, func(i, j int) bool { return result.Observations[i].At.Before(result.Observations[j].At) })
-	if err := enrichAnalysisGraphs(ctx, result.Observations); err != nil {
+	// Zero keeps the decoder's small-file policy. The remaining stages share
+	// the analysis process CPU budget unless a test requests a fixed width.
+	parallelism := workers
+	if parallelism <= 0 {
+		parallelism = analysisParallelism()
+	}
+	if err := enrichAnalysisGraphsWithWorkers(ctx, result.Observations, parallelism); err != nil {
 		return result, err
 	}
-	research, err := accumulator.research.finish(ctx, accumulator, result.Observations)
+	if err := groups.resolve(ctx, snapshot, workers); err != nil {
+		return result, err
+	}
+	research, err := accumulator.research.finishGrouped(ctx, accumulator, result.Observations, parallelism, groups)
 	if err != nil {
 		return result, err
 	}
-	research.ReceiverGroups, err = accumulator.research.receiverGroups(ctx, accumulator, research.Messages, result.Observations, samples, result.Result.StartedAt)
+	result.GroupSeries, err = groups.result(ctx, &result, accumulator.byNode)
+	if err != nil {
+		return result, err
+	}
+	research.ReceiverGroups, err = accumulator.research.receiverGroups(ctx, accumulator, research.Messages, result.GroupSeries, samples, result.Result.StartedAt, parallelism)
 	if err != nil {
 		return result, err
 	}
@@ -338,10 +308,16 @@ func analysisBucket(seconds, width int64) int64 {
 }
 
 func analysisDistribution(values []float64) ([]analysisPoint, []analysisPoint) {
-	cdf, histogram := []analysisPoint{}, []analysisPoint{}
 	if len(values) == 0 {
-		return cdf, histogram
+		return []analysisPoint{}, []analysisPoint{}
 	}
+	cdf := latencyCDF(values)
+	return cdf, latencyHistogram(values, values[0], values[len(values)-1], len(values))
+}
+
+// latencyCDF sorts the measurements in place.
+func latencyCDF(values []float64) []analysisPoint {
+	cdf := []analysisPoint{}
 	sort.Float64s(values)
 	step := max(1, (len(values)+199)/200)
 	for i := 0; i < len(values); {
@@ -354,17 +330,26 @@ func analysisDistribution(values []float64) ([]analysisPoint, []analysisPoint) {
 		}
 		i = end
 	}
-	count := min(30, max(1, int(math.Ceil(math.Sqrt(float64(len(values)))))))
-	width := (values[len(values)-1] - values[0]) / float64(count)
-	if width == 0 {
-		return cdf, []analysisPoint{{values[0], float64(len(values))}}
+	return cdf
+}
+
+// Use the exact same bins as the whole-run histogram, so side-by-side bars
+// compare counts over identical intervals without interpolating measurements.
+func latencyHistogram(values []float64, low, high float64, total int) []analysisPoint {
+	if len(values) == 0 {
+		return []analysisPoint{}
 	}
-	histogram = make([]analysisPoint, count)
-	for i := range histogram {
-		histogram[i].X = values[0] + (float64(i)+0.5)*width
+	count := min(30, max(1, int(math.Ceil(math.Sqrt(float64(total))))))
+	width := (high - low) / float64(count)
+	if width == 0 {
+		return []analysisPoint{{X: low, Y: float64(len(values))}}
+	}
+	out := make([]analysisPoint, count)
+	for i := range out {
+		out[i].X = low + (float64(i)+.5)*width
 	}
 	for _, value := range values {
-		histogram[min(count-1, int((value-values[0])/width))].Y++
+		out[min(count-1, max(0, int((value-low)/width)))].Y++
 	}
-	return cdf, histogram
+	return out
 }

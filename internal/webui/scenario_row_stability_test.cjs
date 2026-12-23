@@ -34,7 +34,7 @@ function fixture() {
     state, document, $:get,
     renderScenarioValidation(){}, renderScenarioImportReview(){}, renderScenarioRunControl(){},
     scenarioOperationBusy:()=>Boolean(state.busy), filteredSavedScenarios:visible,
-    formatResultTime:value=>value, formatScenarioID:value=>value, formatScenarioListDate:value=>value,
+    formatResultTime:value=>value, formatScenarioListDate:value=>value,
     escapeHTML:value=>String(value).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
     KPLLibraryGroups:{
       isFiltered:()=>false,

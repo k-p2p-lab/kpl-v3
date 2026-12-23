@@ -17,7 +17,7 @@ import (
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
-const currentAnalysisVersion = 11
+const currentAnalysisVersion = 12
 const analysisJobLimit = 32
 const analysisJobFile = "analysis-job.json"
 const analysisResultFile = "analysis-result.json"
@@ -326,7 +326,7 @@ func (s *Server) startAnalysisJobExpected(ctx context.Context, id string, refres
 	if err != nil {
 		return analysisJobStatus{}, err
 	}
-	result, err := s.readSavedResultContext(ctx, runs, id)
+	result, err := s.readSavedResultContext(ctx, runs, id, false)
 	_ = runs.Close()
 	if err != nil {
 		return analysisJobStatus{}, err
@@ -457,17 +457,7 @@ func (s *Server) runAnalysisJob(ctx context.Context, job *analysisJob) {
 		}
 		report("saving", 0)
 		analysis.AnalysisID = job.status.ID
-		compact := analysis
-		compact.Observations = []analysisObservation{}
-		compact.ScoreTimeline = []analysisScoreSeries{}
-		compact.Timeline = []analysisBin{}
-		compact.BandwidthTimeline = []bandwidthBin{}
-		if analysis.Research != nil {
-			research := *analysis.Research
-			research.MessageCount = len(research.Messages)
-			research.Messages = []researchMessage{}
-			compact.Research = &research
-		}
+		compact := compactSingleAnalysis(analysis)
 		return s.saveAnalysisJob(ctx, job, analysis, compact)
 	}()
 	s.analysisJobMu.Lock()

@@ -38,6 +38,16 @@ func TestObservationWorkerHelper(t *testing.T) {
 		}
 		client := &runWorkerClient{peer: peer, runID: start.RunID}
 		return func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
+			if method == "bandwidth" {
+				client.accumulator = newLiveRunMetricAccumulator()
+				for i, group := range []string{"fresh", "old"} {
+					event := bandwidthEvent("s", 1, 5, 100, 200, false)
+					event.Timestamp = time.Now().UTC().Add(-time.Duration(i) * time.Minute)
+					event.Group, event.NodeID, event.RunID = group, group, start.RunID
+					client.accumulator.observe(event)
+				}
+				return nil, client.publishSummary(ctx)
+			}
 			at := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
 			observation := analysisObservation{RunID: start.RunID, At: at, Groups: []analysisGroup{}}
 			if method == "large" || method == "two-chunks" {
@@ -510,4 +520,36 @@ func (r *cancelObservationReader) Read(data []byte) (int, error) {
 	n, err := r.Reader.Read(data)
 	r.cancel()
 	return n, err
+}
+
+func TestWorkerSummarySuppliesLiveBandwidthPerGroup(t *testing.T) {
+	s, broker, process, _, _ := observationWorkerFixture(t, nil)
+	if err := process.Call(t.Context(), "bandwidth", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := s.state.snapshotForTopologyView(true, false)
+	all := snapshot.Metrics.Bandwidth
+	fresh := scopeMetrics(t, snapshot.Metrics, "fresh").Bandwidth
+	old := scopeMetrics(t, snapshot.Metrics, "old").Bandwidth
+	if all == nil || fresh == nil || old == nil || all.CurrentRates == nil || fresh.CurrentRates == nil || old.CurrentRates == nil {
+		t.Fatalf("live worker omitted bandwidth rates: all=%+v fresh=%+v old=%+v", all, fresh, old)
+	}
+	if all.CurrentRates.ReportingSessions != 1 || all.CurrentRates.StaleSessions != 1 || all.CurrentRates.SentBitsPerSecond != 320 ||
+		!fresh.CurrentRates.Available || fresh.CurrentRates.SentBitsPerSecond != 320 || old.CurrentRates.Available || old.CurrentRates.StaleSessions != 1 {
+		t.Fatalf("incorrect live rates: all=%+v fresh=%+v old=%+v", all.CurrentRates, fresh.CurrentRates, old.CurrentRates)
+	}
+	s.state.mu.Lock()
+	delayed := s.state.workerSummaries[broker.runID]
+	delayed.At = time.Now().Add(-time.Minute)
+	s.state.workerSummaries[broker.runID] = delayed
+	s.state.mu.Unlock()
+	next := s.state.snapshotForTopologyView(true, false)
+	if next.Metrics.Bandwidth.CurrentRates != nil || scopeMetrics(t, next.Metrics, "fresh").Bandwidth.CurrentRates != nil || fresh.CurrentRates == nil {
+		t.Fatal("delayed summary kept a stale rate or mutated the previous snapshot")
+	}
+	stored, err := s.state.readWorkerSummary(broker.runID)
+	if err != nil || stored.Metrics.Bandwidth == nil || stored.Metrics.Bandwidth.SentBytes != 400 || stored.Metrics.Bandwidth.CurrentRates != nil ||
+		scopeMetrics(t, stored.Metrics, "fresh").Bandwidth.CurrentRates != nil {
+		t.Fatalf("durable summary leaked live rates or lost totals: %+v %v", stored.Metrics, err)
+	}
 }

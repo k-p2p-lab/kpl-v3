@@ -105,6 +105,13 @@ func compactSingleAnalysis(analysis resultAnalysis) resultAnalysis {
 	compact := analysis
 	compact.Observations = []analysisObservation{}
 	compact.ScoreTimeline = []analysisScoreSeries{}
+	compact.GroupSeries = append([]analysisGroupSeries(nil), analysis.GroupSeries...)
+	for i := range compact.GroupSeries {
+		g := &compact.GroupSeries[i]
+		g.Members, g.MessageDuplicates = nil, nil
+		g.Timeline = []analysisBin{}
+		g.BandwidthTimeline = []bandwidthBin{}
+	}
 	compact.Timeline = []analysisBin{}
 	compact.BandwidthTimeline = []bandwidthBin{}
 	if analysis.Research != nil {
@@ -263,7 +270,8 @@ func newAnalysisProcessHandler(_ context.Context, data json.RawMessage, peer *wo
 			return nil, err
 		}
 		result.Reliability, result.SourceHash = metadata.Reliability, metadata.SourceHash
-		result.Summary, result.AsOf = batchSummary(result.Runs), time.Now().UTC()
+		result.summarize()
+		result.AsOf = time.Now().UTC()
 		full, err := writeAnalysisProcessJSON(ctx, peer, "full", result)
 		return analysisProcessResult{Outputs: []analysisOutputInfo{full}, SourceHash: result.SourceHash, CPUs: runtime.GOMAXPROCS(0), MemoryLimitBytes: debug.SetMemoryLimit(-1)}, err
 	}, nil

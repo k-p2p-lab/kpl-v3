@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +17,46 @@ import (
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
+
+func TestTopologyPreparePreservesLostAcknowledgementThroughRunWorker(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		transport      error
+		status         int
+		body           string
+		retry, timeout bool
+	}{
+		{"connection closed", io.EOF, 0, "", true, false},
+		{"response timeout", os.ErrDeadlineExceeded, 0, "", true, true},
+		{"empty response", nil, http.StatusOK, "", true, false},
+		{"truncated response", nil, http.StatusOK, `{"nodeId":`, true, false},
+		{"invalid response", nil, http.StatusOK, "not JSON", false, false},
+		{"plan conflict", nil, http.StatusConflict, "EOF", false, false},
+		{"peer unavailable", nil, http.StatusServiceUnavailable, "", true, false},
+		{"canceled", context.Canceled, 0, "", false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, _ := topologyFormationFixture(t, 1, nil)
+			s.client = &http.Client{Transport: discoveryTransport(func(*http.Request) (*http.Response, error) {
+				if test.transport != nil {
+					return nil, test.transport
+				}
+				return &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.body))}, nil
+			})}
+			broker := &runWorkerBroker{server: s, runID: "run"}
+			call := workerAgentCall{BaseURL: s.state.agents["agent"].URL, Method: http.MethodPost,
+				Path: "/api/v1/nodes/node-0000/topology", Input: json.RawMessage(`{"stage":"prepare"}`), Output: true}
+			_, err := broker.dispatchAgent(t.Context(), call)
+			if err == nil {
+				t.Fatal("missing acknowledgement accepted")
+			}
+			received := encodeWorkerError(err).decode()
+			if retryTopologyPrepare(received) != test.retry || topologyCommandTimedOut(received) != test.timeout {
+				t.Fatalf("received %v, retry=%t timeout=%t", received, retryTopologyPrepare(received), topologyCommandTimedOut(received))
+			}
+		})
+	}
+}
 
 func TestTopologyCommandTimeoutDiagnosisPreservesTransportCauses(t *testing.T) {
 	for _, test := range []struct {

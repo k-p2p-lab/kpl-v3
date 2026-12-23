@@ -97,19 +97,19 @@ func TestSettledHistogramsReuseHistoryAndRefreshLateEvidence(t *testing.T) {
 		a.observe(event)
 	}
 	now := windowTestEpoch.Add(30 * time.Second)
-	_, first := a.livePrometheusSummary("run", now)
+	_, first, _ := a.livePrometheusSummary("run", now)
 	key := propagationSeriesKey{"agent-receiver", "topic"}
 	if first[key] == nil || first[key].count != 1 {
 		t.Fatalf("stable delivery missing: %+v", first)
 	}
-	_, second := a.livePrometheusSummary("run", now.Add(time.Hour))
+	_, second, _ := a.livePrometheusSummary("run", now.Add(time.Hour))
 	if second[key] != first[key] {
 		t.Fatal("settled historical histogram was rebuilt")
 	}
 	// An earlier valid observation must correct latency and bucket counts even
 	// if it arrives immediately after a scrape. The old shared map stays immutable.
 	a.observe(windowDeliveredEvent("receiver", "session", 4, 11))
-	_, refreshed := a.livePrometheusSummary("run", now.Add(time.Hour+time.Millisecond))
+	_, refreshed, _ := a.livePrometheusSummary("run", now.Add(time.Hour+time.Millisecond))
 	if refreshed[key] == first[key] || refreshed[key].count != 1 || refreshed[key].sum != 1 || first[key].sum != 2 {
 		t.Fatalf("late evidence or immutable snapshot broken: first=%+v refreshed=%+v", first[key], refreshed[key])
 	}

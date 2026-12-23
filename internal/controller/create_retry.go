@@ -17,9 +17,16 @@ type uncertainNodeCreateError struct{ error }
 
 func (e *uncertainNodeCreateError) Unwrap() error { return e.error }
 
+// The Run worker receives the broker's transport classification along with
+// the error text. An HTTP error status alone never sets this marker.
+type interruptedCreateResponse struct{ error }
+
+func (e *interruptedCreateResponse) Unwrap() error { return e.error }
+
 func retryableCreateTransport(err error) bool {
+	var interrupted *interruptedCreateResponse
 	var networkError net.Error
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+	return errors.As(err, &interrupted) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.As(err, &networkError) && networkError.Timeout()
 }

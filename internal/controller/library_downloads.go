@@ -115,7 +115,7 @@ func (s *Server) checkLibraryDownloadItems(ctx context.Context, kind string, ids
 		}
 		// A bulk export selects exact Run IDs, including members of a batch.
 		// Group membership validation deliberately treats batches as one key.
-		if _, err := s.readSavedResult(runs, id); err != nil {
+		if _, err := s.readSavedResultContext(ctx, runs, id, false); err != nil {
 			return err
 		}
 	}

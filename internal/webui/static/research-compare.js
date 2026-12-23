@@ -148,7 +148,7 @@
         on.runs.map((a) =>
           divide(
             R.value(a, "logical_recv_iwant"),
-            a.research?.messages?.length || a.research?.messageCount || 0,
+            (a.research?.messages?.length || a.research?.messageCount || 0) - (a.research?.localPublications || 0),
           ),
         ),
       ).mean,
@@ -321,21 +321,9 @@
     const maps = curves.map((c) => new Map(c.map((p) => [p.x, p.y])));
     return xs.map((x) => ({
       x,
+      n: curves.length,
       y: maps.reduce((sum, m) => sum + (m.get(x) || 0), 0) / curves.length,
     }));
-  }
-  function runDistribution(analysis, key) {
-    const research = analysis.research;
-    const curve = research?.[key];
-    if (curve?.length) return curve;
-    // The compact summary can have an empty arrival curve both when reach is
-    // measured zero and when timing or the receiver population is unknown.
-    if (research?.eligiblePopulation > 0 &&
-      ((key === "propagationCDF" && research.summary?.reachability?.average === 0) ||
-       (key === "duplicateCDF" && analysis.metrics?.duplicates === 0))) {
-      return [{ x: 0, y: 0 }];
-    }
-    return [];
   }
   function buildCharts(entries, options = {}) {
     const selected = aggregate(entries).filter(
@@ -386,7 +374,8 @@
                 x: xValue(g),
                 y: s.mean,
                 error: s.sd,
-                label: `${g.case}; n=${s.n}`,
+                n: s.n,
+                label: `${g.case}; n=${s.n ?? "N/A"}`,
               };
             })
             .sort((a, b) => a.x - b.x),
@@ -425,6 +414,7 @@
               x: xValue(g),
               y: stat.mean,
               error: stat.sd,
+              n: stat.n,
               colorValue: finite(color)
                 ? colorMax === colorMin
                   ? 0.5
@@ -804,7 +794,7 @@
         ),
         fitted = B.average(
           g.runs.map((a) => a.research?.degreeFit?.density || []), "line",
-        ).map(({ x, y }) => ({ x, y }));
+        ).map(({ x, y, n }) => ({ x, y, n }));
       const predicted = observed.map((p) => ({
         x: p.x,
         y: studentPDF(p.x, df, loc, scale),
@@ -873,14 +863,15 @@
               : "Time (s)",
           normalize ? "Relative peak (max = 1)" : "Original value",
           selected.map((g) => {
-            const points = (
-                key.endsWith("CDF") ? R.averageCurves : meanDistribution
-              )(g.runs.map(a => runDistribution(a, key)).filter(curve => curve.length)),
+            const curves = g.runs.map(a => R.runDistribution(a, key)).filter(curve => curve.length),
+              points = key.endsWith("CDF")
+                ? R.averageCurves(curves).map(p => ({ ...p, n: curves.length }))
+                : meanDistribution(curves),
               peak = points.reduce((m, p) => Math.max(m, p.y), 0);
             return {
               name: `${g.series} / ${g.case}`,
               points: normalize
-                ? points.map((p) => ({ x: p.x, y: divide(p.y, peak) }))
+                ? points.map((p) => ({ ...p, y: divide(p.y, peak) }))
                 : points,
             };
           }),

@@ -376,14 +376,19 @@ func TestPeerScoreThresholdSkipValidationAndSnapshot(t *testing.T) {
 		t.Fatal("threshold skipAtomicValidation was not mapped")
 	}
 
-	server := &Server{}
+	server := &Server{telemetry: newTelemetry(model.Node{}, "", "", nil)}
+	server.config.NodeConfig.GossipSub = model.GossipSubConfig{
+		Score: &model.PeerScoreConfig{AppSpecificWeight: 1}, ScoreInspectInterval: "1s",
+	}
 	peerID := corepeer.ID("peer-a")
-	server.recordPeerScores(map[corepeer.ID]float64{peerID: 1.25})
+	server.recordDetailedPeerScores(time.Now(), map[corepeer.ID]*pubsub.PeerScoreSnapshot{
+		peerID: {Score: 1.25, AppSpecificScore: 1.25},
+	})
 	server.scoreMu.RLock()
-	score := server.peerScores[peerID.String()]
+	score, sample := server.peerScores[peerID.String()], server.scoreSample
 	server.scoreMu.RUnlock()
-	if score != 1.25 {
-		t.Fatalf("peer score snapshot = %v, want 1.25", score)
+	if score != 1.25 || sample == nil || sample.Components["total"].Mean != score {
+		t.Fatalf("peer score snapshot = %v, sample = %+v, want 1.25", score, sample)
 	}
 }
 

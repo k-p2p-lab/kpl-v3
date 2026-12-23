@@ -93,6 +93,26 @@ test('image fixture checks readiness on its final permitted turn and keeps the t
   assert.equal(exhausted, 40);
 });
 
+test("a queued close from the previous result cannot cancel a newly opened analysis", async () => {
+  const { ui, element } = fixture(async path => {
+    const id = path.includes("/next") ? "next" : "run";
+    return path.includes("/result?") ? artifact(id) : job(id);
+  });
+  const dialog = element("resultImagesDialog");
+  await ui.open("run");
+  // Browsers dispatch close asynchronously. The dialog can reopen before it arrives.
+  dialog.open = false;
+  const opened = ui.open("next");
+  assert.equal(dialog.open, true);
+  dialog.listeners.close();
+  await opened;
+  assert.match(element("downloadResultAnalysis").href, /next-job$/);
+  assert.equal(element("downloadAllResultImages").hidden, false);
+  assert.equal(element("resultPeerGroup").disabled, false);
+  dialog.close();
+  assert.equal(element("downloadAllResultImages").hidden, true);
+});
+
 test("retry restores saved-result images after a research rendering failure", async () => {
   const previous = globalThis.KPLResearchTools;
   let renderTools;
@@ -1017,4 +1037,186 @@ test('Run and batch analysis starts and forced refresh bind the observed job ID 
     await f.ui.open('run',{isBatch,refresh});
     assert.equal(posts,1);assert.match(f.element('resultImagesStatus').textContent,/outcome unknown/);
   }
+});
+
+function groupedResult(id = "run") {
+  const a = artifact(id), at = a.asOf;
+  a.analysisVersion = 12;
+  a.result.startedAt = at;
+  a.metrics.peerGroups = [
+    { group: "A", metrics: { latencySamples: 1, averageLatencyMs: 7, p95LatencyMs: 7, published: 0, delivered: 1,
+      bandwidth: { samples: 1, sentBytes: 16, receivedBytes: 64 },
+      gossipsubControl: [{ direction: "send", controlType: "ihave", messageIds: 3, rpcs: 2 }] } },
+    { group: "B", metrics: { published: 1, delivered: 0 } },
+    { group: "", metrics: { duplicates: 1 } },
+  ];
+  const row = (group, ready, diameter) => ({ group, ready, scoreMean: ready,
+    layers: [{ protocol: "gossipsub", nodes: ready, averageDegree: 2, metrics: { diameter } }] });
+  a.observations = [{ at, groups: [row("", 9, 8), row("A", 3, 1), row("B", 6, 5)] }];
+  a.scoreTimeline = [row("", 9), row("A", 3), row("B", 6)].map(g => ({
+    group: g.group, points: [{ at, components: { p1: { mean: g.ready, count: 1 } } }],
+  }));
+  a.groupSeries = [
+    { group: "A", members: ["receiver"], timeline: [{ at, publish: 0, deliver: 1, duplicate: 0 }], binSeconds: 1,
+      controls: [{ at, values: { send_ihave: 2 } }], controlBinSeconds: 5, bandwidthBinSeconds: 1,
+      bandwidthTimeline: [{ at, sentBytes: 16, receivedBytes: 64 }],
+      degreeDistribution: [{ x: 2, y: 1 }], summary: { diameter: { average: 1 } },
+      messageDuplicates: { 0: [{ x: 2, y: 1 }] } },
+    { group: "B", members: ["relay", "another"], timeline: [{ at, publish: 1, deliver: 0 }], binSeconds: 1 },
+    { group: "" },
+  ];
+  a.research = {
+    degreeDistribution: [{ x: 10, y: 1 }], controls: [{ at, values: { send_ihave: 99 } }],
+    messages: [{ id: "message", topic: "topic", publisher: "sender", at, nodes: [
+      { id: "relay", parent: "sender", seconds: .2, hop: 1, source: "eager" },
+      { id: "receiver", parent: "relay", seconds: .8, hop: 2, source: "lazy" },
+      { id: "another", parent: "sender", seconds: .1, hop: 1, source: "eager" },
+    ], duplicateTimeline: [{ x: 2, y: 20 }] }],
+    receiverGroups: [{ group: "A", messageCount: 1, eligiblePopulation: 2,
+      latencyCDF: [{ x: 7, y: 1 }], latencyHistogram: [{ x: 7, y: 1 }], propagationCDF: [{ x: .8, y: .5 }],
+      overview: { messageSeries: {}, originCounts: { eager: 0, lazy: 1, unknown: 0 }, receiversTime: [], receiversHop: [] },
+      summary: { reachability: { average: .5 } } }],
+  };
+  return a;
+}
+
+test("saved peer groups use local events and preserve receiver paths across groups", () => {
+  const R = require("./static/research-charts.js"), F = require("./static/research-files.js");
+  const a = groupedResult(), before = JSON.stringify(a);
+  const selected = R.selectPeerGroup(a, "A");
+  const charts = images.buildCharts(selected);
+  const chart = id => charts.find(c => c.id === id);
+  const first = (id, i = 0) => chart(id).series[i].points[0].y;
+  assert.equal(first("graph-diameter-gossipsub"), 1);
+  assert.equal(first("peer-lifecycle"), 3);
+  assert.equal(first("peer-score-p1"), 3);
+  assert.equal(first("message-activity"), 0);
+  assert.equal(first("message-activity", 1), 1);
+  assert.equal(first("gossipsub-control"), 2);
+  assert.equal(first("control-raw"), .4);
+  assert.equal(first("p2p-throughput"), .128);
+  assert.equal(first("research-propagationCDF"), .5);
+  assert.equal(first("origin-estimates", 0), 0);
+  assert.equal(chart("latency-cdf").series.length, 1);
+  assert.equal(chart("latency-cdf").series[0].points.at(-1).x, 7);
+  assert.equal(R.value(selected, "diameter"), 1);
+  assert.equal(R.value(selected, "reachability"), .5);
+  assert.equal(R.value(selected, "bandwidth_sent"), 16);
+  assert.match(F.chartCSV(chart("message-activity")), /"peer_group".*"Group: A"/s);
+  const detail = R.messageCharts(a, 0, "A");
+  assert.deepEqual(detail[1].series[0].points, [{ x: 2, y: 1 }]);
+  assert.deepEqual(detail[2].series[0].points, [{ x: 2, y: 1 }]);
+  assert.deepEqual(detail[3].tree.nodes.map(n => [n.id, !!n.pathContext]), [["receiver", false], ["relay", true]]);
+  const rows = F.chartCSV(detail[3]).trimEnd().split("\r\n");
+  assert.equal(rows.length, 3);
+  assert.match(rows[0], /^"node_id",.*"peer_group","path_context"$/);
+  assert.match(rows[1], /^"receiver","relay",.*"Group: A","false"$/);
+  assert.match(rows[2], /^"relay","sender",.*"Group: A","true"$/);
+  assert.equal(F.chartCSV({ tree: { nodes: [] }, peerGroup: "A" }), rows[0] + "\r\n");
+  assert.equal(JSON.stringify(a), before);
+  assert.equal(R.selectPeerGroup(a, null), a);
+  assert.equal(R.selectPeerGroup(a, "absent"), null);
+});
+
+test("unavailable receiver, graph and score evidence never falls back to Run totals", () => {
+  const R = require("./static/research-charts.js");
+  const a = groupedResult();
+  const unknown = images.buildCharts(R.selectPeerGroup(a, ""));
+  function measured(charts, id) {
+    return charts.find(c => c.id === id)?.series.some(s => s.points.some(p => Number.isFinite(p.y))) || false;
+  }
+  for (const id of ["peer-lifecycle", "peer-score-p1", "graph-diameter-gossipsub", "control-totals-entries", "research-propagationCDF", "origin-estimates"])
+    assert.equal(measured(unknown, id), false, id);
+  const sender = images.buildCharts(R.selectPeerGroup(a, "B"));
+  assert.equal(measured(sender, "message-activity"), true);
+  assert.equal(measured(sender, "latency-cdf"), false);
+  assert.equal(measured(sender, "origin-estimates"), false);
+  assert.equal(measured(sender, "degree-probability"), false);
+  assert.equal(R.selectPeerGroup(sample(), ""), null);
+});
+
+test("batch groups exclude absent runs, keep contributing counts and include observed zeros", () => {
+  const B = require("./static/batch-analysis.js");
+  const runs = [groupedResult("first"), groupedResult("second"), sample("legacy")];
+  for (const run of runs) run.result.batchId = "batch";
+  runs[1].groupSeries[0].timeline[0].deliver = 0;
+  const summary = { "metrics.reachability": { count: 1, average: .5, deviation: null } };
+  const original = { version: 1, batchId: "batch", aggregation: "equal-run-mean-v1", expectedRuns: 3, runs,
+    summary: { "metrics.reachability": { count: 3, average: .9 } }, groupSummaries: [{ group: "A", summary }] };
+  const view = B.selectPeerGroup(original, "A");
+  assert.deepEqual(view.absentRunIds, ["legacy"]);
+  assert.deepEqual(view.summary, summary);
+  const charts = B.build(view, images.buildCharts);
+  const delivered = charts.find(c => c.id === "message-activity").series[1].points[0];
+  assert.equal(delivered.y, .5);
+  assert.equal(delivered.n, 2);
+  assert.ok(Math.abs(delivered.error - Math.SQRT1_2) < 1e-14);
+  const ratio = charts.find(c => c.id === "summary-metrics-reachability").series[0].points[0];
+  assert.equal(ratio.n, 1);
+  assert.equal(ratio.y, .5);
+  assert.match(B.summaryCSV(view.summary, view.peerGroup), /"peer_group".*"Group: A"/s);
+  assert.equal(B.selectPeerGroup(original, "missing"), null);
+  assert.equal(original.runs.length, 3);
+});
+
+test("changing the saved group reuses the displayed artifact, retains filters and replaces only image exports", async () => {
+  const a = groupedResult();
+  a.metrics.measurementIncomplete = true;
+  a.metrics.peerGroups[0].metrics.measurementIncomplete = true;
+  a.groupSeries.push({ group: 'unsafe/"><text>' });
+  let requests = 0, lastSVG;
+  const { ui, element } = fixture(async path => {
+    requests++;
+    return path.includes("/result?") ? a : job();
+  }, async svg => { lastSVG = svg; return png; });
+  await ui.open("run");
+  const input = element("resultPeerGroup"), zip = element("downloadAllResultImages");
+  assert.equal(element("resultPeerScope").hidden, false);
+  const evidence = element("resultPeerCoverage");
+  assert.match(evidence.textContent, /Incomplete evidence/);
+  assert.ok(!input.innerHTML.includes("<text>"));
+  const href = element("downloadResultAnalysis").href;
+  element("resultMetricSearch").value = "latency";
+  input.value = "g:A";
+  input.listeners.change();
+  await settle(() => !zip.hidden);
+  assert.match(zip.download, /Group_ A.*-group-2-images.zip/);
+  assert.match(lastSVG, /Group: A/);
+  assert.match(evidence.textContent, /Incomplete evidence/);
+  assert.equal(element("resultMetricSearch").value, "latency");
+  assert.equal(element("downloadResultAnalysis").href, href);
+  assert.equal(requests, 2);
+  input.value = "g:B";
+  input.listeners.change();
+  assert.doesNotMatch(evidence.textContent, /Incomplete evidence/);
+  input.value = "";
+  input.listeners.change();
+  await settle(() => !zip.hidden);
+  assert.doesNotMatch(zip.download, /-group-/);
+  assert.match(evidence.textContent, /Incomplete evidence/);
+  assert.equal(requests, 2);
+  ui.remove("run");
+});
+
+test("batch observation warnings count only included runs for the selected group", async () => {
+  const runs = [groupedResult("one"), groupedResult("two"), sample("three")];
+  for (const a of runs) a.result.batchId = "batch";
+  runs[0].metrics.peerGroups[0].metrics.measurementIncomplete = true;
+  runs[0].metrics.measurementIncomplete = runs[2].metrics.measurementIncomplete = true;
+  const data = { version: 1, aggregation: "equal-run-mean-v1", analysisId: "id", batchId: "batch",
+    expectedRuns: 3, missingRuns: 0, excluded: [], runs, summary: {},
+    reliability: { attempts: 3, failed: 0, canceled: 0, interrupted: 0, retries: 0, failedAttemptRate: 0 } };
+  const { ui, element } = fixture(async path => path.includes("/result?") ? data
+    : { batchId: "batch", id: "id", analysisVersion: 12, state: "completed" }, async () => png);
+  await ui.openBatch("batch");
+  const input = element("resultPeerGroup"), evidence = element("resultPeerCoverage");
+  assert.match(evidence.textContent, /Incomplete evidence in 2 of 3 runs/);
+  input.value = "g:A";
+  input.listeners.change();
+  assert.match(evidence.textContent, /Incomplete evidence in 1 of 2 runs/);
+  assert.match(element("batchAnalysisSummary").innerHTML, /Entire batch · 3 started attempts/);
+  input.value = "g:B";
+  input.listeners.change();
+  assert.doesNotMatch(evidence.textContent, /Incomplete evidence/);
+  ui.remove("batch");
 });

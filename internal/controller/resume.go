@@ -584,14 +584,18 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 				cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup previous run %s: %w", runID, fenceErr))
 				continue
 			}
-			if deleted {
-				s.state.mu.Lock()
-				if run, exists := s.state.experiments[runID]; exists {
-					run.TelemetryPending = false
-					s.state.experiments[runID] = run
-				}
-				s.state.mu.Unlock()
-			} else {
+			// A completed Run can already have a newer batch size in memory.
+			// Persist only outstanding ACKs or failed writes, so checking old
+			// Agents does not rewrite the source of an unchanged analysis.
+			s.state.mu.Lock()
+			run, exists := s.state.experiments[runID]
+			persistAck := !deleted && (run.TelemetryPending || s.state.failedRunWrites[runID])
+			if deleted && exists {
+				run.TelemetryPending = false
+				s.state.experiments[runID] = run
+			}
+			s.state.mu.Unlock()
+			if persistAck {
 				if err := s.updateExperimentContext(drainCtx, runID, func(run *model.Experiment) { run.TelemetryPending = false }); err != nil {
 					cleanupErrors = append(cleanupErrors, fmt.Errorf("persist cleanup delivery ACK for %s: %w", runID, err))
 				}

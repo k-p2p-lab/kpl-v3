@@ -37,7 +37,7 @@ func summaryWorkerFactory(ctx context.Context, raw json.RawMessage, peer *worker
 		}
 		snapshot := workerSnapshotFromDescriptor(callCtx, peer, 0, start.Snapshot)
 		accumulator := newLiveRunMetricAccumulator()
-		counters := newControllerMetrics(&state{})
+		counters := newEventCounters()
 		var cursor int64
 		for _, file := range snapshot.files {
 			if file.name != "events.jsonl" {
@@ -72,8 +72,8 @@ func summaryWorkerFactory(ctx context.Context, raw json.RawMessage, peer *worker
 }
 
 func makeRunWorkerSummary(accumulator *runMetricAccumulator, runID string, now time.Time, cursor int64) runWorkerSummary {
-	metrics, histograms := accumulator.livePrometheusSummary(runID, now)
-	summary := runWorkerSummary{RunID: runID, Metrics: metrics, At: now, Cursor: cursor}
+	metrics, histograms, deadline := accumulator.livePrometheusSummary(runID, now)
+	summary := runWorkerSummary{RunID: runID, Metrics: metrics, At: now, Cursor: cursor, NextRefreshAt: deadline}
 	for key, histogram := range histograms {
 		row := workerHistogram{AgentID: key.agentID, Topic: key.topic, Count: histogram.count, Sum: histogram.sum}
 		for _, bound := range propagationBounds {
@@ -81,13 +81,6 @@ func makeRunWorkerSummary(accumulator *runMetricAccumulator, runID string, now t
 		}
 		summary.Histograms = append(summary.Histograms, row)
 	}
-	accumulator.dataMu.RLock()
-	for _, publication := range accumulator.window.publications {
-		if publication.deadline.After(now) && (summary.NextRefreshAt.IsZero() || publication.deadline.Before(summary.NextRefreshAt)) {
-			summary.NextRefreshAt = publication.deadline
-		}
-	}
-	accumulator.dataMu.RUnlock()
 	return summary
 }
 

@@ -101,6 +101,50 @@ test('batch bandwidth averages measured rates, retains gaps, and excludes absent
   assert.equal(gap.y, 10); assert.equal(gap.n, 1);
 });
 
+test('adjacent activity, control and traffic bins share one batch boundary at fractional Run starts', () => {
+  const a = run('a', '2026-09-10T00:00:03.535Z', 10);
+  const stamp = s => at('2026-09-10T00:00:00Z', s);
+  a.timeline = [3, 4].map(second => ({ at: stamp(second), publish: 1 }));
+  a.research.controlBinSeconds = a.bandwidthBinSeconds = 5;
+  a.research.controls = [0, 5].map(second => ({ at: stamp(second), values: { send_ihave: 5 } }));
+  a.bandwidthTimeline = [0, 5].map(second => ({ at: stamp(second), sentBytes: 625, receivedBytes: 0 }));
+  const charts = batch.build(data([a]), images.buildCharts);
+  for (const [id, times] of [
+    ['message-activity', [-0.535, 0.465, 1.465]],
+    ['control-raw', [-3.535, 1.465, 6.465]],
+    ['p2p-throughput', [-3.535, 1.465, 6.465]],
+  ]) {
+    const points = charts.find(c => c.id === id).series[0].points;
+    assert.deepEqual(points.map(p => p.x), times, id);
+    assert.ok(points.every(p => p.y === 1 && p.n === 1 && !p.breakBefore), id);
+  }
+});
+
+test('a receiver group without a bandwidth interval cannot contribute its previous rate or byte total', () => {
+  const a = run('a', '2026-09-10T00:00:00.733Z', 10), b = run('b', '2026-09-10T01:00:00.733Z', 20);
+  for (const [r, seconds, sentBytes] of [[a, [0, 15], 1000], [b, [0, 5, 10, 15], 5000]]) {
+    r.groupSeries = [{ group: 'readers', bandwidthBinSeconds: 5,
+      bandwidthTimeline: seconds.map(second => ({
+        at: at(r.result.startedAt, second), sentBytes, receivedBytes: 0,
+        protocols: [{ protocol: 'gossip', sentBytes, receivedBytes: 0 }],
+      })),
+    }];
+  }
+  const scoped = batch.selectPeerGroup(data([a, b]), 'readers');
+  const charts = batch.build(scoped, images.buildCharts);
+  for (const [id, expected] of [['p2p-throughput', 8], ['bandwidth-cumulative', 10000 / 1024],
+    ['bandwidth-protocol-send-rate', 8], ['bandwidth-protocol-send-bytes', 10000 / 1024]]) {
+    const points = charts.find(c => c.id === id).series[0].points;
+    const inside = points.find(p => p.x === 10);
+    assert.deepEqual([inside.n, inside.y, inside.error], [1, expected, null], id);
+    assert.equal(points.find(p => p.x === 15).n, 2);
+  }
+  const one = images.buildCharts(scoped.runs[0]).find(c => c.id === 'p2p-throughput');
+  assert.equal(one.series[0].points.find(p => p.x === 15).breakBefore, true);
+  assert.equal((images.chartSVG(one).match(/<path d="([^"]+)"[^>]+stroke-width="2"/)[1].match(/M/g) || []).length, 2);
+  assert.match(files.chartCSV(one), /"break_before"/);
+});
+
 test('line and step batch means exclude unobserved score segments while retaining measured endpoints', () => {
   const curves = [
     [{ x: 0, y: 2 }, { x: 10, y: 8, breakBefore: true }],

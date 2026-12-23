@@ -111,6 +111,7 @@ class PathExtractorCLITests(unittest.TestCase):
         receiver_delivery = event("deliver", "receiver", 20, "relay")
         receiver_delivery["fields"].pop("clockBasis")
         event("duplicate", "receiver", 25, "publisher")
+        event("duplicate", "publisher", 29, "receiver")
         event("send_ihave", "publisher", 5, fields={
             "controlEntries": 1, "messageIdCount": 1, "messageIdsComplete": True,
         })
@@ -167,6 +168,8 @@ class PathExtractorCLITests(unittest.TestCase):
         self.assertEqual(manifests[1]["counts"]["telemetry_replays_skipped"], 1)
         receivers = {row["node"]: row for row in self.csv_rows(parallel_out, "receiver_paths.csv.gz")}
         self.assertEqual(set(receivers), {"relay", "receiver"})
+        duplicates = self.csv_rows(parallel_out, "duplicate_candidates.csv.gz")
+        self.assertEqual([row["receiver"] for row in duplicates], ["receiver"])
         self.assertEqual((receivers["relay"]["parent"], receivers["relay"]["hop"]), ("publisher", "1"))
         self.assertEqual((receivers["receiver"]["parent"], receivers["receiver"]["hop"]), ("relay", "2"))
         self.assertEqual(float(receivers["receiver"]["parent_delta_raw"]), 10.0)

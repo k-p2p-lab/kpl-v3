@@ -224,7 +224,7 @@ func TestBootstrapRegistryRequiresRunAndReturnsOnlyReadyBootNodesFromThatRun(t *
 	}
 }
 
-func TestTopicDiscoveryRegistryFiltersAndPrioritizesCandidates(t *testing.T) {
+func TestTopicDiscoveryRegistryFiltersAndOrdersByNodeID(t *testing.T) {
 	server := New(ServerConfig{DataDir: t.TempDir()}, nil)
 	now := time.Now().UTC()
 	server.state.mu.Lock()
@@ -292,14 +292,13 @@ func TestTopicDiscoveryRegistryFiltersAndPrioritizesCandidates(t *testing.T) {
 	if len(nodes) != 3 {
 		t.Fatalf("discovery nodes=%+v, want subscriber, publisher, and relay", nodes)
 	}
-	if nodes[0].NodeID != "subscriber" || !nodes[0].Subscribed {
-		t.Fatalf("first discovery node=%+v, want subscribed candidate first", nodes[0])
-	}
-	if nodes[1].NodeID != "publisher" || nodes[1].Subscribed || nodes[2].NodeID != "relay" || nodes[2].Subscribed {
-		t.Fatalf("fallback discovery nodes=%+v, want deterministic non-subscriber order", nodes[1:])
-	}
-	if nodes[0].PeerID != "peer-subscriber" || len(nodes[0].Addresses) != 1 {
-		t.Fatalf("discovery identity/address missing: %+v", nodes[0])
+	for i, id := range []string{"publisher", "relay", "subscriber"} {
+		if nodes[i].NodeID != id || nodes[i].Subscribed != (id == "subscriber") {
+			t.Fatalf("discovery nodes=%+v, want node ID order independent of subscription", nodes)
+		}
+		if nodes[i].PeerID != "peer-"+id || len(nodes[i].Addresses) != 1 {
+			t.Fatalf("discovery identity/address missing: %+v", nodes[i])
+		}
 	}
 	recorder = httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/discovery?runId=run-a&requesterNodeId=requester&topic=%20topic-a%20", nil))

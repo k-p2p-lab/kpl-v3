@@ -46,7 +46,7 @@ func TestReceiverGroupHopPDFPreservesLongPathProbabilityMass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	groups, err := accumulator.research.receiverGroups(t.Context(), accumulator, research.Messages, nil, nil, epoch)
+	groups, err := accumulator.research.receiverGroups(t.Context(), accumulator, research.Messages, nil, nil, epoch, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestReceiverGroupsUnknownEvidenceZeroDenominatorAndCanceledWork(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	groups, err := a.receiverGroups(context.Background(), accumulator, research.Messages, nil, nil, time.Time{})
+	groups, err := a.receiverGroups(context.Background(), accumulator, research.Messages, nil, nil, time.Time{}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestReceiverGroupsUnknownEvidenceZeroDenominatorAndCanceledWork(t *testing.
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := a.receiverGroups(ctx, accumulator, research.Messages, nil, nil, time.Time{}); err == nil {
+	if _, err := a.receiverGroups(ctx, accumulator, research.Messages, nil, nil, time.Time{}, 1); err == nil {
 		t.Fatal("canceled work continued")
 	}
 	reverse := newResearchAccumulator()

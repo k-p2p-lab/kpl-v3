@@ -88,7 +88,7 @@ func TestV4ExamplesValidateAndV3ActionsRemainAvailable(t *testing.T) {
 			}
 		})
 	}
-	for _, name := range []string{"scenario-v3-topology.yaml", "scenario-v3-mesh-freeze.yaml", "scenario-v3-schedule.yaml"} {
+	for _, name := range []string{"scenario-v3-topology.yaml", "scenario-v3-mesh-freeze.yaml"} {
 		data, err := os.ReadFile("../../examples/" + name)
 		if err != nil {
 			t.Fatal(err)

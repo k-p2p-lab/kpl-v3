@@ -104,6 +104,28 @@ func assertIncrementalBatchMatchesFresh(t *testing.T, got, fresh batchAnalysisRe
 	}
 }
 
+func TestWorkerAppendPreservesCompletedAnalysisSources(t *testing.T) {
+	s, _ := isolatedAnalysisServer(t)
+	original := completedAppendBatch(t, s, 2)
+	id := original[0].BatchID
+	_, pair := incrementalBatchAnalyze(t, s, id, false)
+	if _, err := s.AppendScenarioBatch(t.Context(), id, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	waitRepetitions(t, s)
+	job, extended := incrementalBatchAnalyze(t, s, id, false)
+	if job.ReusedRuns != 2 || job.AnalyzedRuns != 1 || len(extended.Runs) != 3 {
+		t.Fatalf("expected only the added Run to be analyzed, reused=%d analyzed=%d runs=%d", job.ReusedRuns, job.AnalyzedRuns, len(extended.Runs))
+	}
+	current := incrementalBatchRuns(extended)
+	for _, prior := range pair.Runs {
+		run := current[prior.Result.ID]
+		if run.Result.Repetitions != 3 || run.Result.SourceRevision != prior.Result.SourceRevision || !run.AsOf.Equal(prior.AsOf) {
+			t.Fatalf("append changed the original analysis or lost the new batch size for %s", prior.Result.ID)
+		}
+	}
+}
+
 func TestBatchIncrementalAppendReadsOnlyNewRunAndMatchesFullAnalysis(t *testing.T) {
 	for _, worker := range []bool{false, true} {
 		for _, seedOnly := range []bool{false, true} {
@@ -147,6 +169,21 @@ func TestBatchIncrementalAppendReadsOnlyNewRunAndMatchesFullAnalysis(t *testing.
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestExtendedBatchOpensNewArchiveOnce(t *testing.T) {
+	for _, worker := range []bool{false, true} {
+		f := newIncrementalBatchFixture(t, worker)
+		s := incrementalBatchRestart(t, f)
+		added := incrementalBatchAppendOne(t, s, f.status.BatchID)
+		archiveTestRun(t, s, added.ID)
+		var reads atomic.Int32
+		s.archiveIOCheck = func() { reads.Add(1) }
+		status, got := incrementalBatchAnalyze(t, s, f.status.BatchID, false)
+		if reads.Load() != 1 || status.ReusedRuns != 2 || status.AnalyzedRuns != 1 || len(got.Runs) != 3 || got.Runs[2].Metrics.Published != 5 {
+			t.Errorf("worker=%v: archive opens=%d reused=%d computed=%d runs=%d", worker, reads.Load(), status.ReusedRuns, status.AnalyzedRuns, len(got.Runs))
 		}
 	}
 }

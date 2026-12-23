@@ -229,6 +229,17 @@ type Metrics struct {
 	Bandwidth *BandwidthSummary `json:"bandwidth,omitempty"`
 
 	GossipSubControl []GossipSubControlMetric `json:"gossipsubControl,omitempty"`
+
+	// PeerGroups partitions local observations by scenario group. Delivery
+	// outcomes belong to receivers even when publishers are in other groups.
+	PeerGroups []PeerGroupMetrics `json:"peerGroups,omitempty"`
+}
+
+// Group is empty only for Peers with missing or conflicting membership.
+// Metrics is a leaf with no PeerGroups of its own.
+type PeerGroupMetrics struct {
+	Group   string  `json:"group"`
+	Metrics Metrics `json:"metrics"`
 }
 
 // GossipSubControlMetric separates wire RPC occurrences from the protobuf
@@ -245,11 +256,23 @@ type GossipSubControlMetric struct {
 
 // TopologySummary retains cluster population counts when graph data is omitted.
 type TopologySummary struct {
-	Included bool `json:"included"`
-	Total    int  `json:"total"`
-	Ready    int  `json:"ready"`
-	Starting int  `json:"starting"`
-	Other    int  `json:"other"`
+	PeerGroups []PeerGroupPopulation `json:"peerGroups,omitempty"`
+	Included   bool                  `json:"included"`
+	Total      int                   `json:"total"`
+	Ready      int                   `json:"ready"`
+	Starting   int                   `json:"starting"`
+	Other      int                   `json:"other"`
+}
+
+// PeerGroupPopulation uses the same dashboard filters as the cluster totals.
+// A group name can recur in a different Run with different membership.
+type PeerGroupPopulation struct {
+	RunID    string `json:"runId"`
+	Group    string `json:"group"`
+	Total    int    `json:"total"`
+	Ready    int    `json:"ready"`
+	Starting int    `json:"starting"`
+	Other    int    `json:"other"`
 }
 
 type Snapshot struct {

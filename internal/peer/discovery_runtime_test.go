@@ -2,60 +2,87 @@ package peer
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/libp2p/go-libp2p"
+	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
-func TestDiscoveryUsesAppliedProfileDegree(t *testing.T) {
-	var candidates []bootstrapNode
-	for index := 0; index < 3; index++ {
-		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableMetrics())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = h.Close() })
-		node := bootstrapNode{NodeID: fmt.Sprintf("candidate-%d", index), PeerID: h.ID().String(), Subscribed: true}
-		for _, addr := range h.Addrs() {
-			node.Addresses = append(node.Addresses, addr.String())
-		}
-		candidates = append(candidates, node)
-	}
-	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(candidates)
-	}))
-	defer registry.Close()
-	for _, stage := range []string{"prepare", "apply"} {
-		t.Run(stage, func(t *testing.T) {
-			s := newMeshFreezeTestServer(t, false)
-			s.config.ControllerURL = registry.URL
-			s.config.NodeConfig.GossipSub.Topics = []string{"topic"}
-			request := profileTestRequest(t, `{"gossipsub":{"params":{"d":1,"dLow":1,"dHigh":1,"dScore":1,"dOut":0}}}`)
-			if _, err := s.executeProfileUpdate(t.Context(), request, nil); err != nil {
+func TestDiscoveryRequiresExplicitOptIn(t *testing.T) {
+	for _, tt := range []struct {
+		router    string
+		mode      string
+		wantQuery bool
+	}{
+		{"gossipsub", "omitted", false},
+		{"gossipsub", "none", false},
+		{"floodsub", "omitted", false},
+		{"randomsub", "omitted", false},
+		{"gossipsub", "controller", true},
+		{"gossipsub", "", true},
+	} {
+		t.Run(tt.router+"/"+tt.mode, func(t *testing.T) {
+			query := make(chan string, 1)
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case query <- r.URL.Path:
+				default:
+				}
+				_, _ = w.Write([]byte("[]"))
+			}))
+			defer registry.Close()
+			cfg := model.GossipSubConfig{Router: tt.router, Topics: []string{"topic"}}
+			if tt.mode != "omitted" {
+				cfg.Discovery = &model.PubSubDiscoveryConfig{Mode: tt.mode}
+			}
+			if tt.router == "randomsub" {
+				degree, size := 6, 100
+				cfg.RandomDegree, cfg.RandomNetworkSize = &degree, &size
+			}
+			s := newRunTestServer(t, model.PeerProcessConfig{
+				Node:       model.Node{ID: "node", RunID: "run", Role: "worker", Generation: 2},
+				NodeConfig: model.NodeConfig{GossipSub: cfg}, ControllerURL: registry.URL,
+			})
+			defer s.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if err := s.startPubSub(ctx); err != nil {
 				t.Fatal(err)
 			}
-			want := len(candidates)
-			if stage == "apply" {
-				request.Stage = "apply"
-				if _, err := s.executeProfileUpdate(t.Context(), request, nil); err != nil {
-					t.Fatal(err)
+			if tt.router == "gossipsub" {
+				request := profileTestRequest(t, `{"gossipsub":{"params":{"dHigh":8}}}`)
+				for _, stage := range []string{"prepare", "apply"} {
+					request.Stage = stage
+					if _, err := s.executeProfileUpdate(ctx, request, nil); err != nil {
+						t.Fatal(err)
+					}
+					params, err := s.pubsub.GossipSubRuntimeParamsSnapshot(ctx)
+					want := 12
+					if stage == "apply" {
+						want = 8
+					}
+					if err != nil || params.Dhi != want || params.D != 6 {
+						t.Fatalf("%s: router params %+v, %v", stage, params, err)
+					}
 				}
-				params, err := s.pubsub.GossipSubRuntimeParamsSnapshot(t.Context())
-				if err != nil || params.Dhi != 1 {
-					t.Fatalf("router did not apply degree: %+v, %v", params, err)
-				}
-				want = 1
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-			s.connectDiscoveryRound(ctx)
-			if got := len(s.host.Network().Peers()); got != want {
-				t.Fatalf("%s: discovery connected %d peers, want %d", stage, got, want)
+			if tt.wantQuery {
+				select {
+				case path := <-query:
+					if path != "/api/v1/discovery" {
+						t.Fatalf("unexpected registry: %s", path)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("explicit Controller discovery did not run")
+				}
+				return
+			}
+			select {
+			case path := <-query:
+				t.Fatalf("unexpected registry request %s", path)
+			case <-time.After(100 * time.Millisecond):
 			}
 		})
 	}

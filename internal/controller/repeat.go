@@ -145,27 +145,6 @@ func (s *Server) startScenarioRepeated(parent context.Context, raw []byte, repet
 	return s.enqueueExperimentsLocked(ctx, batch, experiments, spec), nil
 }
 
-// Caller holds cancelMu; the global order is cancelMu -> persistMu -> state.mu.
-func (s *Server) reserveRepeatedResults(experiments []model.Experiment, raw []byte) (resultErr error) {
-	s.state.persistMu.Lock()
-	defer s.state.persistMu.Unlock()
-	return s.reserveRepeatedResultsLocked(experiments, raw)
-}
-
-// Caller holds cancelMu and persistMu. Used by retry admission as well.
-func (s *Server) reserveRepeatedResultsLocked(experiments []model.Experiment, raw []byte) error {
-	if err := s.reserveRepeatedFilesLocked(experiments, raw); err != nil {
-		return err
-	}
-	s.state.mu.Lock()
-	for _, experiment := range experiments {
-		s.state.experiments[experiment.ID] = experiment
-	}
-	s.state.mu.Unlock()
-	s.state.notify()
-	return nil
-}
-
 // Reserve files without exposing in-memory runs; append commits its group record
 // only after every new result directory has been prepared.
 func (s *Server) reserveRepeatedFilesLocked(experiments []model.Experiment, raw []byte) (resultErr error) {

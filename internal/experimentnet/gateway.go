@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
 type GatewayConfig struct {
@@ -58,8 +60,18 @@ func GatewayHandler(config GatewayConfig, transport http.RoundTripper) (http.Han
 		pr.SetURL(target)
 		// The validated handler has already removed the routing prefix.
 		pr.Out.URL.Path, pr.Out.URL.RawPath = pr.In.URL.Path, ""
-	}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-		http.Error(w, "experiment control gateway upstream unavailable", http.StatusBadGateway)
+	}, ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+		status := http.StatusBadGateway
+		if r.Method == http.MethodPost && r.URL.Path == "/topology" {
+			// Preserve the difference between an interrupted transport
+			// and a permanent rejection of the requested plan.
+			status = http.StatusServiceUnavailable
+			var networkErr net.Error
+			if errors.As(err, &networkErr) && networkErr.Timeout() {
+				status = http.StatusGatewayTimeout
+			}
+		}
+		http.Error(w, "experiment control gateway upstream unavailable", status)
 	}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Peers synchronize clocks against this existing public health endpoint.
@@ -108,11 +120,17 @@ func GatewayHandler(config GatewayConfig, transport http.RoundTripper) (http.Han
 
 type gatewayTargetKey struct{}
 
-func RunGateway(ctx context.Context, config GatewayConfig) error {
+func newGatewayTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.MaxIdleConns, transport.MaxIdleConnsPerHost = 256, 64
+	transport.IdleConnTimeout = model.PeerControlIdleTimeout
 	transport.ResponseHeaderTimeout = 45 * time.Second
+	return transport
+}
+
+func RunGateway(ctx context.Context, config GatewayConfig) error {
+	transport := newGatewayTransport()
 	defer transport.CloseIdleConnections()
 	handler, err := GatewayHandler(config, transport)
 	if err != nil {

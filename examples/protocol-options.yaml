@@ -69,7 +69,7 @@ profiles:
           subscriptionBufferSize: 256
           validator: {format: envelope, maxBytes: 4194304, timeout: 1s, concurrency: 4, inline: false}
       rpcInspector: {maxMessages: 256, maxSubscriptions: 32, maxControlEntries: 16384}
-      # Omit discovery to keep KPL's budgeted Controller polling.
+      # Omit discovery to leave topic discovery disabled.
       # Explicit controller selects libp2p discovery with the configured connector.
       discovery:
         mode: controller

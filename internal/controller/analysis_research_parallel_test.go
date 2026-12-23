@@ -147,7 +147,11 @@ func TestResearchParallelMessagesAndReceiverGroupsPreserveSerialArtifact(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			research.ReceiverGroups, err = metrics.research.receiverGroupsWithWorkers(ctx, metrics, research.Messages, observations, samples, epoch, workers)
+			series, err := newGroupTimelines(metrics.membership()).result(ctx, &resultAnalysis{Observations: observations}, metrics.byNode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			research.ReceiverGroups, err = metrics.research.receiverGroups(ctx, metrics, research.Messages, series, samples, epoch, workers)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,6 +165,19 @@ func TestResearchParallelMessagesAndReceiverGroupsPreserveSerialArtifact(t *test
 			}
 			if research.MessageCount != 257 || research.OrphanReceipts != 1 || len(research.ReceiverGroups) != 5 || research.UnknownOrigins == 0 {
 				t.Fatalf("fixture lost important populations: messages=%d orphans=%d groups=%d unknown=%d", research.MessageCount, research.OrphanReceipts, len(research.ReceiverGroups), research.UnknownOrigins)
+			}
+			for _, group := range research.ReceiverGroups {
+				stat := group.Summary["node_count"]
+				if group.Group == "" {
+					if stat.Average != nil {
+						t.Fatal("unknown receivers inherited the run-wide graph")
+					}
+					continue
+				}
+				if stat.Count != len(observations) {
+					t.Fatalf("%s graph samples = %d, want %d", group.Group, stat.Count, len(observations))
+				}
+				researchClose(t, stat.Average, 6)
 			}
 		})
 	}

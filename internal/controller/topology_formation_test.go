@@ -109,7 +109,7 @@ func TestWorkerTopologyJournalPreservesSeedsAndMetricFields(t *testing.T) {
 		for _, event := range source {
 			accumulator.observe(event)
 		}
-		control := accumulator.summarizeGossipSubControl()
+		control := accumulator.control.summary()
 		if len(control) != 1 || control[0].Entries != 2 || control[0].MessageIDs != 8 {
 			t.Fatalf("control metrics after worker append: %+v", control)
 		}
@@ -226,6 +226,9 @@ func TestTopologyFormationER500PreparesEntireDomainBeforeApplying(t *testing.T) 
 		}
 		if event.Type == "topology_assignment" {
 			assignments++
+			if event.Group != "workers" {
+				t.Fatalf("planned node %s has group %q", event.NodeID, event.Group)
+			}
 			if event.Fields["evidence"] != "planned" || event.Fields["topologyId"] != planID {
 				t.Fatal("intended adjacency was recorded as an observed link")
 			}

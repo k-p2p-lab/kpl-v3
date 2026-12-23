@@ -321,34 +321,15 @@
     }));
   }
   function chartCSV(chart) {
-    const panels = chart.panels || [chart];
-    const hasBreaks = panels.some(panel => (panel.series || []).some(series =>
-      (series.points || []).some(point => point.breakBefore)));
+    const scope = chart.peerGroup == null ? [] : [chart.peerGroup ? "Group: " + chart.peerGroup : "Unknown Group"];
     // Quoting alone does not make a spreadsheet formula literal. Escape
     // textual labels, retaining actual signed numeric samples unchanged.
     const quote = (v) => {
       let text = String(v ?? "");
       if (typeof v === "string" && /^\s*[=+@-]/.test(text)) text = "'" + text;
       return '"' + text.replace(/"/g, '""') + '"';
-    },
-      rows = [
-        ["panel", "series", "x", "y", "y_sd", "x_sd", "color_value", "label", "n", ...(hasBreaks ? ["break_before"] : [])],
-      ];
-    for (const panel of panels)
-      for (const s of panel.series || [])
-        for (const p of s.points || [])
-          rows.push([
-            panel.title,
-            s.name,
-            p.x,
-            p.y,
-            p.error,
-            p.xError,
-            p.colorValue,
-            p.label,
-            p.n,
-            ...(hasBreaks ? [Boolean(p.breakBefore)] : []),
-          ]);
+    };
+    const rows = [];
     if (chart.tree) {
       rows.push([
         "node_id",
@@ -358,6 +339,7 @@
         "estimated_path_source",
         "estimated_link_source",
         "evidence",
+        ...(scope.length ? ["peer_group", "path_context"] : []),
       ]);
       for (const n of chart.tree.nodes || [])
         rows.push([
@@ -368,7 +350,29 @@
           n.source,
           n.linkEstimate,
           (n.evidence || []).join(" | "),
+          ...(scope.length ? [scope[0], Boolean(n.pathContext)] : []),
         ]);
+    } else {
+      const panels = chart.panels || [chart];
+      const hasBreaks = panels.some(panel => (panel.series || []).some(series =>
+        (series.points || []).some(point => point.breakBefore)));
+      rows.push(["panel", "series", "x", "y", "y_sd", "x_sd", "color_value", "label", "n", ...(hasBreaks ? ["break_before"] : []), ...(scope.length ? ["peer_group"] : [])]);
+      for (const panel of panels)
+        for (const s of panel.series || [])
+          for (const p of s.points || [])
+            rows.push([
+              panel.title,
+              s.name,
+              p.x,
+              p.y,
+              p.error,
+              p.xError,
+              p.colorValue,
+              p.label,
+              p.n,
+              ...(hasBreaks ? [Boolean(p.breakBefore)] : []),
+              ...scope,
+            ]);
     }
     return rows.map((row) => row.map(quote).join(",")).join("\r\n") + "\r\n";
   }

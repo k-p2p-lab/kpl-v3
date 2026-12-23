@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"runtime"
 	"sync"
 )
 
@@ -15,12 +14,6 @@ const (
 	analysisDecodeQueueBytes = 8 << 20
 	analysisDecodeMaxLine    = 16 << 20
 )
-
-// Decode can occupy both CPUs of a small analysis worker. The caller owns
-// reads, progress and reduction; decoder workers never touch shared metrics.
-func analysisDecodeParallelism() int {
-	return max(1, runtime.GOMAXPROCS(0))
-}
 
 type analysisDecodeBatch[T any] struct {
 	data      []byte
@@ -52,15 +45,11 @@ func (batch *analysisDecodeBatch[T]) decode(ctx context.Context) {
 	}
 }
 
-func scanDecodedAnalysisFile[T any](ctx context.Context, file resultFile, consume func(T) error) error {
-	return scanDecodedAnalysisFileWithWorkers(ctx, file, 0, consume)
-}
-
 // A zero worker count selects the production policy. Explicit counts exercise
 // the same parser/reducer with serial and parallel execution in regression tests.
 func scanDecodedAnalysisFileWithWorkers[T any](ctx context.Context, file resultFile, workers int, consume func(T) error) error {
 	if workers <= 0 {
-		workers = analysisDecodeParallelism()
+		workers = analysisParallelism()
 		if file.size < analysisDecodeBatchBytes {
 			workers = 1
 		}

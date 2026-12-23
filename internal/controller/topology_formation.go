@@ -169,6 +169,7 @@ func (s *Server) topologyTargets(runID string, generation uint64, phase scenario
 			return nil, fmt.Errorf("topology node %q has a duplicate Peer ID", target.ID)
 		}
 		seen[info.ID] = true
+		targets[i].Group = current.Group
 		targets[i].Addresses = slices.Clone(current.Addresses)
 	}
 	return targets, nil
@@ -222,7 +223,7 @@ func (s *Server) recordTopologyPlan(ctx context.Context, runID string, phase sce
 			if len(positions) == len(targets) {
 				fields["position"] = positions[i]
 			}
-			batch.Events = append(batch.Events, model.TraceEvent{RunID: runID, NodeID: targets[i].ID, PeerID: targets[i].PeerID,
+			batch.Events = append(batch.Events, model.TraceEvent{RunID: runID, NodeID: targets[i].ID, Group: targets[i].Group, PeerID: targets[i].PeerID,
 				Type: "topology_assignment", Topic: phase.Topic, Fields: fields})
 		}
 		if err := s.state.appendEventsContext(ctx, batch); err != nil {

@@ -316,7 +316,7 @@ func (s *Server) serve(ctx context.Context, listener, metricsListener net.Listen
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      190 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       model.AgentAPIIdleTimeout,
 	}
 	var metricsServer *http.Server
 	if metricsListener != nil {
@@ -809,7 +809,7 @@ const peerShutdownUnconfirmed = "peerShutdownUnconfirmed"
 // The Agent can confirm removal without seeing the Peer exit cleanly.
 // Preserve that distinction in the journal, including after intent replay.
 func peerTerminationEvent(id, agentID string, node model.Node, at time.Time) model.TraceEvent {
-	event := model.TraceEvent{EventID: id, RunID: node.RunID, NodeID: node.ID, AgentID: agentID, Type: "measurement_terminated", Timestamp: at}
+	event := model.TraceEvent{EventID: id, RunID: node.RunID, NodeID: node.ID, Group: node.Group, AgentID: agentID, Type: "measurement_terminated", Timestamp: at}
 	if node.Metadata[peerShutdownUnconfirmed] == "true" {
 		event.Fields = map[string]any{peerShutdownUnconfirmed: true}
 	}

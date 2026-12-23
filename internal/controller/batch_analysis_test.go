@@ -401,6 +401,26 @@ func TestBatchCompactionDistinguishesZeroReceiptsFromMissingTiming(t *testing.T)
 	}
 }
 
+func TestBatchDuplicateCurveUsesRemoteCopies(t *testing.T) {
+	for _, copies := range []float64{0, 1} {
+		a := resultAnalysis{Research: &researchAnalysis{
+			EligiblePopulation: 2,
+			Summary:            map[string]analysisStatistic{"drc": scalarStat(numberPointer(copies))},
+			Messages:           []researchMessage{{At: time.Unix(100, 0)}},
+		}}
+		// One additional copy returned to the publisher of an anonymous message.
+		a.Metrics.Duplicates = 1 + int(copies)
+		compactBatchAnalysis(&a)
+		curve := a.Research.DuplicateCDF
+		if copies == 0 && (len(curve) != 1 || curve[0] != (analysisPoint{})) {
+			t.Errorf("lost run with zero remote duplicates: %v", curve)
+		}
+		if copies > 0 && len(curve) != 0 {
+			t.Errorf("missing timing for a remote duplicate became a measured zero: %v", curve)
+		}
+	}
+}
+
 func TestBatchMembershipIgnoresDisplayCacheAndOrder(t *testing.T) {
 	a := savedResult{ID: "a", BatchID: "batch", State: "completed", Iteration: 1, Repetitions: 2}
 	b := a

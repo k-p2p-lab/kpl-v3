@@ -10,6 +10,7 @@ import (
 
 type bandwidthSessionKey struct{ nodeID, sessionID string }
 type bandwidthInterval struct {
+	nodeID                   string
 	at                       time.Time
 	durationNS               int64
 	receivedBytes, sentBytes int64
@@ -73,7 +74,7 @@ func (a *bandwidthAccumulator) observe(e model.TraceEvent) *bandwidthInterval {
 	for _, p := range prev.sample.Protocols {
 		old[p.Protocol] = p
 	}
-	interval := bandwidthInterval{at: e.Timestamp, durationNS: s.ElapsedNS - prev.sample.ElapsedNS, receivedBytes: s.ReceivedBytes - prev.sample.ReceivedBytes, sentBytes: s.SentBytes - prev.sample.SentBytes}
+	interval := bandwidthInterval{nodeID: e.NodeID, at: e.Timestamp, durationNS: s.ElapsedNS - prev.sample.ElapsedNS, receivedBytes: s.ReceivedBytes - prev.sample.ReceivedBytes, sentBytes: s.SentBytes - prev.sample.SentBytes}
 	// Bound the whole-run representation before installing any session delta.
 	if interval.receivedBytes > math.MaxInt64-a.receivedBytes || interval.sentBytes > math.MaxInt64-a.sentBytes {
 		a.rejected++
@@ -117,53 +118,88 @@ func (s bandwidthSession) rateFactor(now time.Time) (float64, bool) {
 	return 8e9 / float64(s.interval.durationNS), true
 }
 
-func (a *bandwidthAccumulator) currentRates(now time.Time) *model.BandwidthRates {
-	out := &model.BandwidthRates{}
-	for _, session := range a.sessions {
-		factor, fresh := session.rateFactor(now)
+func (s bandwidthSession) addRates(now time.Time, run, group *model.BandwidthRates) {
+	if s.sample.Final {
+		return
+	}
+	factor, fresh := s.rateFactor(now)
+	for _, out := range [...]*model.BandwidthRates{run, group} {
+		if out == nil {
+			continue
+		}
 		if !fresh {
 			out.StaleSessions++
 			continue
 		}
-		if !session.sample.Final {
-			out.ReportingSessions++
-		}
-		out.SentBitsPerSecond += float64(session.interval.sentBytes) * factor
-		out.ReceivedBitsPerSecond += float64(session.interval.receivedBytes) * factor
+		out.ReportingSessions++
+		out.SentBitsPerSecond += float64(s.interval.sentBytes) * factor
+		out.ReceivedBitsPerSecond += float64(s.interval.receivedBytes) * factor
 	}
-	// All finalized sessions are a measured zero; entirely stale active
-	// sessions have an unknown rate even if other sessions already finalized.
-	out.Available = out.ReportingSessions > 0 || (len(a.sessions) > 0 && out.StaleSessions == 0)
-	return out
 }
 
-func (a *bandwidthAccumulator) summarize() *model.BandwidthSummary {
-	if a.samples == 0 && a.rejected == 0 {
+func finishBandwidthRates(bw *model.BandwidthSummary) {
+	if bw == nil {
+		return
+	}
+	// All finalized sessions are a measured zero. Entirely stale active
+	// sessions have an unknown rate even if other sessions already finalized.
+	out := bw.CurrentRates
+	out.Available = out.ReportingSessions > 0 || (bw.Sessions > 0 && out.StaleSessions == 0)
+}
+
+// Build summaries from accepted source sessions without copying a session
+// index for every group.
+type bandwidthSummary struct {
+	totals    model.BandwidthSummary
+	protocols map[string]model.BandwidthProtocol
+}
+
+func (b *bandwidthSummary) add(session bandwidthSession) {
+	s := session.sample
+	b.totals.Sessions++
+	b.totals.ReceivedBytes += s.ReceivedBytes
+	b.totals.SentBytes += s.SentBytes
+	if s.Final {
+		b.totals.FinalizedSessions++
+	}
+	if session.at.After(b.totals.LatestAt) {
+		b.totals.LatestAt = session.at
+	}
+	if b.protocols == nil && len(s.Protocols) != 0 {
+		b.protocols = make(map[string]model.BandwidthProtocol, len(s.Protocols))
+	}
+	for _, p := range s.Protocols {
+		total := b.protocols[p.Protocol]
+		total.Protocol = p.Protocol
+		total.ReceivedBytes += p.ReceivedBytes
+		total.SentBytes += p.SentBytes
+		b.protocols[p.Protocol] = total
+	}
+}
+
+func (b *bandwidthSummary) result() *model.BandwidthSummary {
+	out := b.totals
+	if out.Samples == 0 && out.RejectedSamples == 0 {
 		return nil
 	}
-	out := &model.BandwidthSummary{ReceivedBytes: a.receivedBytes, SentBytes: a.sentBytes, Scope: model.BandwidthScope, Sessions: len(a.sessions), Samples: a.samples, RejectedSamples: a.rejected, SupersededSamples: a.superseded, Protocols: []model.BandwidthProtocol{}}
-	protocols := make(map[string]model.BandwidthProtocol)
-	for _, session := range a.sessions {
-		s := session.sample
-		if s.Final {
-			out.FinalizedSessions++
-		}
-		if session.at.After(out.LatestAt) {
-			out.LatestAt = session.at
-		}
-		for _, p := range s.Protocols {
-			total := protocols[p.Protocol]
-			total.Protocol = p.Protocol
-			total.ReceivedBytes += p.ReceivedBytes
-			total.SentBytes += p.SentBytes
-			protocols[p.Protocol] = total
-		}
-	}
-	for _, p := range protocols {
+	out.Scope = model.BandwidthScope
+	out.Protocols = make([]model.BandwidthProtocol, 0, len(b.protocols))
+	for _, p := range b.protocols {
 		out.Protocols = append(out.Protocols, p)
 	}
 	sort.Slice(out.Protocols, func(i, j int) bool { return out.Protocols[i].Protocol < out.Protocols[j].Protocol })
-	return out
+	return &out
+}
+
+func (a *bandwidthAccumulator) summarize() *model.BandwidthSummary {
+	var summary bandwidthSummary
+	summary.totals.Samples = a.samples
+	summary.totals.RejectedSamples = a.rejected
+	summary.totals.SupersededSamples = a.superseded
+	for _, session := range a.sessions {
+		summary.add(session)
+	}
+	return summary.result()
 }
 
 // Bins integrate interval-average bytes/s over their overlapping time. The area

@@ -157,25 +157,25 @@ func (s *state) recordAnalysisObservation(runID string, now time.Time, contexts 
 
 func makeAnalysisObservation(runID string, now time.Time, nodes []model.Node, agents map[string]model.Agent) analysisObservation {
 	result := analysisObservation{RunID: runID, At: now, Groups: []analysisGroup{}}
-	groups := map[string][]model.Node{"": {}}
-	fresh := make(map[string]bool)
-	for _, node := range nodes {
+	groups := map[string][]*model.Node{"": make([]*model.Node, 0, len(nodes))}
+	fresh := make(map[string]*model.Node, len(nodes))
+	for i := range nodes {
+		node := &nodes[i]
 		groups[""] = append(groups[""], node)
 		if node.Group != "" {
 			groups[node.Group] = append(groups[node.Group], node)
 		}
-		fresh[node.ID] = node.State == model.NodeReady && node.PeerID != "" && agentIsOnline(agents[node.AgentID], now) &&
-			!node.LastSeen.IsZero() && now.Sub(node.LastSeen) <= agentStaleAfter
+		if node.State == model.NodeReady && node.PeerID != "" && agentIsOnline(agents[node.AgentID], now) &&
+			!node.LastSeen.IsZero() && now.Sub(node.LastSeen) <= agentStaleAfter {
+			fresh[node.ID] = node
+		}
 	}
 	edges := networkEdgesAt(nodes, agents, now)
 	graphs := make(map[string]map[string]map[string]struct{})
 	coefficients := make(map[string]map[string]float64)
 	for _, protocol := range []string{"transport", "kademlia", "gossipsub"} {
 		adj := make(map[string]map[string]struct{})
-		for _, node := range nodes {
-			if !fresh[node.ID] {
-				continue
-			}
+		for _, node := range fresh {
 			if protocol != "transport" && node.OverlayObservedAt.IsZero() {
 				continue
 			}
@@ -195,10 +195,6 @@ func makeAnalysisObservation(runID string, now time.Time, nodes []model.Node, ag
 			adj[edge.Target][edge.Source] = struct{}{}
 		}
 		graph := analysisGraph{Protocol: protocol, Nodes: []string{}, Groups: []string{}, Edges: [][2]int{}}
-		nodeGroups := make(map[string]string)
-		for _, node := range nodes {
-			nodeGroups[node.ID] = node.Group
-		}
 		for id := range adj {
 			graph.Nodes = append(graph.Nodes, id)
 		}
@@ -206,7 +202,7 @@ func makeAnalysisObservation(runID string, now time.Time, nodes []model.Node, ag
 		index := make(map[string]int)
 		for i, id := range graph.Nodes {
 			index[id] = i
-			graph.Groups = append(graph.Groups, nodeGroups[id])
+			graph.Groups = append(graph.Groups, fresh[id].Group)
 		}
 		for i, id := range graph.Nodes {
 			for other := range adj[id] {
@@ -245,11 +241,16 @@ func makeAnalysisObservation(runID string, now time.Time, nodes []model.Node, ag
 			case model.NodeFailed:
 				group.Failed++
 			}
-			if !fresh[node.ID] {
+			if fresh[node.ID] == nil {
 				continue
 			}
 			group.Reporting++
-			if node.ScoreSample.Fresh(now) {
+			// The Agent keeps per-target scores and their inspection together.
+			// A newer status cannot refresh either. Legacy Peers send totals only.
+			if node.ScoreSample != nil {
+				if !node.ScoreSample.Fresh(now) {
+					continue
+				}
 				if group.ScoreComponents == nil {
 					group.ScoreComponents = make(map[string]model.ScoreStatistic)
 				}

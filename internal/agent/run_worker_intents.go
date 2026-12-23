@@ -22,6 +22,7 @@ type peerCreationIntent struct {
 	AgentID          string      `json:"agentId"`
 	RunID            string      `json:"runId"`
 	NodeID           string      `json:"nodeId"`
+	Group            string      `json:"group,omitempty"`
 	Generation       uint64      `json:"generation"`
 	Epoch            string      `json:"epoch"`
 	AttemptName      string      `json:"attemptName"`
@@ -54,7 +55,7 @@ func (s *Server) beginPeerIntent(proc *process, node model.Node) (model.Node, er
 	s.mu.RLock()
 	epoch := proc.workerEpoch
 	s.mu.RUnlock()
-	intent := peerCreationIntent{Version: 2, AgentID: s.config.ID, RunID: node.RunID, NodeID: node.ID, Generation: node.Generation, Epoch: epoch, AttemptName: name, StartedAt: node.StartedAt, AdmissionUntil: time.Now().Add(dockerAdmissionTimeout), TerminationID: rand.Text()}
+	intent := peerCreationIntent{Version: 2, AgentID: s.config.ID, RunID: node.RunID, NodeID: node.ID, Group: node.Group, Generation: node.Generation, Epoch: epoch, AttemptName: name, StartedAt: node.StartedAt, AdmissionUntil: time.Now().Add(dockerAdmissionTimeout), TerminationID: rand.Text()}
 	data, err := json.Marshal(intent)
 	var published bool
 	if err == nil {
@@ -306,7 +307,7 @@ func (s *Server) recoverPeerIntent(ctx context.Context, path string) error {
 		if intent.TerminalNode != nil {
 			node = *intent.TerminalNode
 		} else {
-			node = model.Node{ID: intent.NodeID, AgentID: intent.AgentID, RunID: intent.RunID, Generation: intent.Generation, State: model.NodeFailed, StartedAt: intent.StartedAt, LastSeen: time.Now().UTC(), Error: "Agent supervisor restarted before Peer finalization", Metadata: map[string]string{"runtime": "docker", "cleanupComplete": "true"}}
+			node = model.Node{ID: intent.NodeID, AgentID: intent.AgentID, RunID: intent.RunID, Group: intent.Group, Generation: intent.Generation, State: model.NodeFailed, StartedAt: intent.StartedAt, LastSeen: time.Now().UTC(), Error: "Agent supervisor restarted before Peer finalization", Metadata: map[string]string{"runtime": "docker", "cleanupComplete": "true"}}
 		}
 		err = s.history.saveNodes([]model.Node{node})
 	}

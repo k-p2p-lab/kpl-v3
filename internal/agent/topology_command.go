@@ -47,12 +47,11 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request, nodeID s
 // from an error message returned by a Peer.
 type topologyPeerResponseError struct {
 	statusCode int
-	status     string
 	message    string
 }
 
 func (e *topologyPeerResponseError) Error() string {
-	return fmt.Sprintf("peer returned %s: %s", e.status, e.message)
+	return e.message
 }
 
 func topologyProxyErrorStatus(err error) int {
@@ -68,7 +67,7 @@ func topologyProxyErrorStatus(err error) int {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return http.StatusServiceUnavailable
 	}
 	var networkErr net.Error
@@ -134,7 +133,8 @@ func (s *Server) proxyTopology(ctx context.Context, nodeID string, request model
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		message, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return result, &topologyPeerResponseError{statusCode: resp.StatusCode, status: resp.Status, message: strings.TrimSpace(string(message))}
+		return result, &topologyPeerResponseError{statusCode: resp.StatusCode,
+			message: fmt.Sprintf("peer returned %s: %s", resp.Status, strings.TrimSpace(string(message)))}
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, model.MaxTopologyRequestBytes+1))
 	if err != nil {

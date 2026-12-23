@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -44,6 +45,7 @@ type batchAnalysisJob struct {
 	force    bool
 }
 type batchAnalysisResult struct {
+	GroupSummaries  []batchGroupSummary          `json:"groupSummaries,omitempty"`
 	SourceHash      string                       `json:"sourceHash,omitempty"`
 	Reliability     batchReliability             `json:"reliability"`
 	Version         int                          `json:"version"`
@@ -195,7 +197,7 @@ func (s *Server) allBatchMembers(ctx context.Context, id string) ([]savedResult,
 			if !entry.IsDir() || !validResultID(entry.Name()) {
 				continue
 			}
-			member, err := s.readSavedResultContext(ctx, root, entry.Name())
+			member, err := s.readSavedResultContext(ctx, root, entry.Name(), false)
 			if err != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -381,6 +383,11 @@ func (s *Server) prepareBatchAnalysisJob(ctx context.Context, job *batchAnalysis
 	for _, member := range selected {
 		job.status.RunIDs = append(job.status.RunIDs, member.ID)
 	}
+	// A different set of contributors cannot reuse the previous aggregate.
+	// Check after queued Runs finish. Each Run still verifies its own input.
+	if job.previous != nil && (job.previous.ExpectedRuns != expected || !slices.Equal(job.previous.RunIDs, job.status.RunIDs)) {
+		job.previous = nil
+	}
 	if err := s.persistBatchAnalysis(job.status); err != nil {
 		return nil, nil, 0, err
 	}
@@ -544,7 +551,7 @@ func (s *Server) runBatchAnalysis(ctx context.Context, job *batchAnalysisJob) {
 		if err != nil {
 			return err
 		}
-		result.Summary = batchSummary(result.Runs)
+		result.summarize()
 		result.AsOf = time.Now().UTC()
 		s.analysisJobMu.Lock()
 		job.status.SourceHash = result.SourceHash

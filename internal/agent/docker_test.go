@@ -160,6 +160,9 @@ func fakeDocker(t *testing.T, settings map[string]string) (*dockerRuntime, strin
 		}
 		command := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestDockerCLIHelper$", "--"}, args...)...)
 		command.Env = append(os.Environ(), "KPL_DOCKER_HELPER=1", "KPL_DOCKER_LOG="+logPath)
+		// Each mock CLI call is a separate test binary. Its race detector
+		// exit delay must not consume the parent test's Docker deadline.
+		command.Env = append(command.Env, "GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 		for name, value := range settings {
 			command.Env = append(command.Env, "KPL_DOCKER_"+name+"="+value)
 		}

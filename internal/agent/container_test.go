@@ -160,7 +160,7 @@ func TestRequestedStopLetsPeerFinishBeforeRemoval(t *testing.T) {
 			node := s.snapshot().Nodes[0]
 			wantWarning := tc.status == http.StatusInternalServerError || tc.status == http.StatusNotFound
 			events, err := s.spool.loadPrefix()
-			if err != nil || len(events) != 1 || events[0].Type != "measurement_terminated" {
+			if err != nil || len(events) != 1 || events[0].Type != "measurement_terminated" || events[0].Group != "workers" {
 				t.Fatalf("termination evidence: %v %v", events, err)
 			}
 			value, inStatus := node.Metadata["peerShutdownUnconfirmed"]
@@ -350,8 +350,10 @@ func TestRunStopDuringRemovalPreservesConfirmedPeerExit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := server.waitStopped(5 * time.Second); err == nil {
-				t.Fatal("injected removal failure was lost")
+			// A timeout can leave the first removal reading settings. Only
+			// change the fixture after the injected Docker error is confirmed.
+			if err := server.waitStopped(5 * time.Second); err == nil || !strings.Contains(err.Error(), "daemon unavailable during rm") {
+				t.Fatalf("expected injected removal failure, got %v", err)
 			}
 			delete(settings, "FAIL")
 			server.stopRunGeneration("run", 2)

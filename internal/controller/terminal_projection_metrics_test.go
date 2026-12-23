@@ -255,7 +255,7 @@ func TestProjectionScrapeKeepsOneCounterAndNodeOwnerAcrossRetirement(t *testing.
 	for range 3 {
 		s.state.metrics.observeEvent(model.TraceEvent{RunID: id, AgentID: "agent", Type: "publish", Topic: "topic"})
 	}
-	collector := &controllerProjectionCollector{events: &controllerEventCollector{metrics: s.state.metrics}, runs: newRunMetricsCollector(s.state), state: newControllerStateCollector(s.state)}
+	collector := newControllerProjectionCollector(s.state.metrics)
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(&projectionMetricInterleave{Collector: collector, step: func() {
 		// The collector has captured current counters and Nodes and closed

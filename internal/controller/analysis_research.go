@@ -28,6 +28,7 @@ type researchNode struct {
 }
 
 type researchMessage struct {
+	LocalPublication  bool                         `json:"localPublication,omitempty"`
 	ID                string                       `json:"id"`
 	Topic             string                       `json:"topic"`
 	Publisher         string                       `json:"publisher"`
@@ -45,6 +46,7 @@ type researchControlBin struct {
 }
 
 type researchAnalysis struct {
+	LocalPublications   int                          `json:"localPublications,omitempty"`
 	ReceiverGroups      []researchReceiverGroup      `json:"receiverGroups,omitempty"`
 	Overview            *researchOverview            `json:"overview,omitempty"`
 	OriginMethod        string                       `json:"originMethod"`
@@ -94,6 +96,7 @@ type deliveryResearch struct {
 	clock              researchClock
 }
 type researchPublication struct {
+	local bool
 	at    time.Time
 	agent string
 	clock researchClock
@@ -116,28 +119,17 @@ type researchGraphEvent struct {
 	node, peer, remote, topic, kind string
 }
 type researchAccumulator struct {
-	nodeGroups     map[string]string
-	groupConflicts map[string]bool
+	nodeGroupIndex
 	publications   map[messageMetricKey]researchPublication
 	peers          map[string]string
 	inference      []originMetadataEvent
 	duplicateTimes map[messageMetricKey]map[duplicateResearchKey]int
-	controls       map[int64]map[string]float64
+	controls       controlBins
 	graphEvents    []researchGraphEvent
 }
 
 func newResearchAccumulator() *researchAccumulator {
-	return &researchAccumulator{nodeGroups: map[string]string{}, groupConflicts: map[string]bool{}, publications: map[messageMetricKey]researchPublication{}, peers: map[string]string{}, duplicateTimes: map[messageMetricKey]map[duplicateResearchKey]int{}, controls: map[int64]map[string]float64{}}
-}
-func (a *researchAccumulator) addControl(at time.Time, key string, n float64) {
-	if at.IsZero() {
-		return
-	}
-	bin := analysisBucket(at.Unix(), 5)
-	if a.controls[bin] == nil {
-		a.controls[bin] = map[string]float64{}
-	}
-	a.controls[bin][key] += n
+	return &researchAccumulator{publications: map[messageMetricKey]researchPublication{}, peers: map[string]string{}, duplicateTimes: map[messageMetricKey]map[duplicateResearchKey]int{}, controls: map[int64]map[string]float64{}}
 }
 func (a *researchAccumulator) observe(e model.TraceEvent) {
 	a.observeNodeGroup(e.NodeID, e.Group)
@@ -146,24 +138,12 @@ func (a *researchAccumulator) observe(e model.TraceEvent) {
 	}
 	a.observeOriginMetadata(e)
 	key := messageMetricKey{e.Topic, e.MessageID}
-	if control, ok := gossipSubControlEvent(e.Type); ok {
-		name := control.direction + "_" + control.controlType
-		// Mesh transitions are counted separately from wire RPC occurrences.
-		if control.controlType == "graft" || control.controlType == "prune" {
-			name += "_rpc"
-		}
-		a.addControl(e.Timestamp, name, 1)
-		if n, ok := numericEventField(e.Fields, "messageIdCount"); ok {
-			a.addControl(e.Timestamp, "logical_"+name, n)
-		}
-		if n, ok := numericEventField(e.Fields, "controlEntries"); ok {
-			a.addControl(e.Timestamp, "entries_"+name, n)
-		}
-	}
+	a.controls.observe(e)
 	switch e.Type {
 	case "publish":
 		if _, ok := a.publications[key]; !ok {
-			a.publications[key] = researchPublication{e.Timestamp, e.AgentID, researchClockOf(e)}
+			local, _ := e.Fields["localPublication"].(bool)
+			a.publications[key] = researchPublication{at: e.Timestamp, agent: e.AgentID, clock: researchClockOf(e), local: local}
 		}
 	case "measurement_start":
 		if topics, ok := targetNodeIDs(e.Fields["subscribedTopics"]); ok && e.NodeID != "" && !e.Timestamp.IsZero() {
@@ -304,10 +284,14 @@ func (a *researchAccumulator) finish(ctx context.Context, metrics *runMetricAccu
 }
 
 func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *runMetricAccumulator, observations []analysisObservation, workers int) (researchAnalysis, error) {
+	return a.finishGrouped(ctx, metrics, observations, workers, nil)
+}
+
+func (a *researchAccumulator) finishGrouped(ctx context.Context, metrics *runMetricAccumulator, observations []analysisObservation, workers int, groups *groupTimelines) (researchAnalysis, error) {
 	// Derived counts belong to this artifact. Retrying a canceled calculation
 	// or rebuilding from the same immutable accumulator must not add them to
 	// the raw control evidence a second time.
-	controls := make(map[int64]map[string]float64, len(a.controls))
+	controls := make(controlBins, len(a.controls))
 	for at, values := range a.controls {
 		copy := make(map[string]float64, len(values))
 		for name, value := range values {
@@ -315,15 +299,18 @@ func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *ru
 		}
 		controls[at] = copy
 	}
-	addControl := func(at time.Time, key string, count float64) {
-		if at.IsZero() {
+	addControl := func(at time.Time, key, node, remote string) {
+		controls.add(at, key, 1)
+		if groups == nil {
 			return
 		}
-		bin := analysisBucket(at.Unix(), 5)
-		if controls[bin] == nil {
-			controls[bin] = make(map[string]float64)
+		group := a.nodeGroups[node]
+		groups.group(group).controls.add(at, key, 1)
+		// A reciprocal transition is one edge. Count it once per
+		// incident group even when its endpoints belong to different groups.
+		if other := a.peers[remote]; remote != "" && other != "" && a.nodeGroups[other] != group {
+			groups.group(a.nodeGroups[other]).controls.add(at, key, 1)
 		}
-		controls[bin][key] += count
 	}
 	out := researchAnalysis{OriginMethod: "message-id-preferred-graft-ihave-iwant-estimate-v2", OriginWindowSeconds: originEvidenceWindow.Seconds(), Definition: "v2-corrected-observations-v1", PopulationBasis: "union of subscribed non-publisher nodes at first receipts; dispatch targets only when membership history is absent", Summary: map[string]analysisStatistic{}, Messages: []researchMessage{}, Controls: []researchControlBin{}, ControlBinSeconds: 5, DegreeDistribution: []analysisPoint{}, PropagationCDF: []analysisPoint{}, DuplicateCDF: []analysisPoint{}, HopPDF: []analysisPoint{}, HopCDF: []analysisPoint{}, EagerCDF: []analysisPoint{}, LazyCDF: []analysisPoint{}}
 	sort.Slice(a.graphEvents, func(i, j int) bool {
@@ -398,7 +385,7 @@ func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *ru
 		if e.kind != "graft" && e.kind != "prune" {
 			continue
 		}
-		addControl(e.at, "send_"+e.kind, 1)
+		addControl(e.at, "send_"+e.kind, e.node, "")
 		if pending[e.topic] == nil {
 			pending[e.topic] = map[researchEdge]bool{}
 			confirmed[e.topic] = map[researchEdge]bool{}
@@ -411,59 +398,25 @@ func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *ru
 			addPending(e.topic, edge)
 			if pending[e.topic][reverse] && !confirmed[e.topic][edge] {
 				confirmed[e.topic][edge], confirmed[e.topic][reverse] = true, true
-				addControl(e.at, "logical_send_graft", 1)
+				addControl(e.at, "logical_send_graft", e.node, e.remote)
 			}
 		} else {
 			if confirmed[e.topic][edge] {
-				addControl(e.at, "logical_send_prune", 1)
+				addControl(e.at, "logical_send_prune", e.node, e.remote)
 			}
 			removePending(e.topic, edge)
 			removePending(e.topic, reverse)
 		}
 	}
-	// Equally weighted saved snapshots are separate from receiver latency samples.
-	graphSeries := map[string][]float64{}
-	distribution := map[float64]float64{}
-	degreeSamples := 0
+	graph := newGraphSamples()
 	for _, observation := range observations {
 		for _, group := range observation.Groups {
-			if group.Group != "" {
-				continue
-			}
-			for _, layer := range group.Layers {
-				if layer.Protocol != "gossipsub" {
-					continue
-				}
-				graphSeries["node_count"] = append(graphSeries["node_count"], float64(layer.Nodes))
-				if layer.AverageDegree != nil {
-					graphSeries["average_degree"] = append(graphSeries["average_degree"], *layer.AverageDegree)
-				}
-				if layer.Clustering != nil {
-					graphSeries["clustering_coefficient"] = append(graphSeries["clustering_coefficient"], *layer.Clustering)
-				}
-				for key, value := range layer.Metrics {
-					if value != nil && key != "node_count" && key != "average_degree" && key != "clustering_coefficient" {
-						graphSeries[key] = append(graphSeries[key], *value)
-					}
-				}
-				if layer.Nodes > 0 {
-					degreeSamples++
-					for _, point := range layer.Degrees {
-						distribution[point.X] += point.Y / float64(layer.Nodes)
-					}
-				}
+			if group.Group == "" {
+				graph.observe(group)
 			}
 		}
 	}
-	for key, values := range graphSeries {
-		out.Summary[key] = analysisStats(values)
-	}
-	if degreeSamples > 0 {
-		for degree, count := range distribution {
-			out.DegreeDistribution = append(out.DegreeDistribution, analysisPoint{degree, count / float64(degreeSamples)})
-		}
-		sort.Slice(out.DegreeDistribution, func(i, j int) bool { return out.DegreeDistribution[i].X < out.DegreeDistribution[j].X })
-	}
+	out.DegreeDistribution = graph.result(out.Summary)
 	origins := newOriginMetadataIndex(a.inference, a.peers)
 	keys := make([]messageMetricKey, 0, len(metrics.messages))
 	for key := range metrics.messages {
@@ -513,6 +466,9 @@ func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *ru
 				continue
 			}
 			item := projection.item
+			if item.LocalPublication {
+				out.LocalPublications++
+			}
 			message := metrics.messages[key]
 			for _, node := range item.Nodes {
 				if node.Hop == nil {
@@ -523,13 +479,13 @@ func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *ru
 				}
 				switch node.Source {
 				case "eager":
-					addControl(message.deliveries[node.ID].timestamp, "eager_count", 1)
+					addControl(message.deliveries[node.ID].timestamp, "eager_count", node.ID, "")
 					if node.Seconds != nil {
 						eagerCounts[*node.Seconds]++
 						eagerTotal++
 					}
 				case "lazy":
-					addControl(message.deliveries[node.ID].timestamp, "lazy_count", 1)
+					addControl(message.deliveries[node.ID].timestamp, "lazy_count", node.ID, "")
 					if node.Seconds != nil {
 						lazyCounts[*node.Seconds]++
 						lazyTotal++
@@ -550,6 +506,15 @@ func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *ru
 					samples[key] = append(samples[key], *stat.Average)
 				}
 			}
+			if groups != nil {
+				for name, counts := range projection.groupDuplicates {
+					row := groups.group(name)
+					if row.messageDuplicates == nil {
+						row.messageDuplicates = make(map[int][]analysisPoint)
+					}
+					row.messageDuplicates[len(out.Messages)] = cumulativePoints(counts, 1)
+				}
+			}
 			out.Messages = append(out.Messages, item)
 		}
 	}
@@ -568,41 +533,8 @@ func (a *researchAccumulator) finishWithWorkers(ctx context.Context, metrics *ru
 		sort.Slice(out.HopPDF, func(i, j int) bool { return out.HopPDF[i].X < out.HopPDF[j].X })
 		out.HopCDF = cumulativePoints(hopCounts, hopTotal)
 	}
-	for len(controls) > 360 {
-		out.ControlBinSeconds *= 2
-		merged := map[int64]map[string]float64{}
-		for at, values := range controls {
-			key := analysisBucket(at, out.ControlBinSeconds)
-			if merged[key] == nil {
-				merged[key] = map[string]float64{}
-			}
-			for name, value := range values {
-				merged[key][name] += value
-			}
-		}
-		controls = merged
-	}
-	totals := map[string]float64{}
-	for at, values := range controls {
-		out.Controls = append(out.Controls, researchControlBin{time.Unix(at, 0).UTC(), values})
-		for name, value := range values {
-			totals[name] += value
-		}
-	}
-	sort.Slice(out.Controls, func(i, j int) bool { return out.Controls[i].At.Before(out.Controls[j].At) })
-	for key, value := range totals {
-		if key != "eager_count" && key != "lazy_count" {
-			out.Summary[key] = scalarStat(numberPointer(value))
-		}
-	}
+	out.Controls, out.ControlBinSeconds = controls.result(out.Summary)
 	out.MessageCount = len(out.Messages)
 	out.DegreeFit = fitDegreeDistribution(ctx, out.DegreeDistribution)
 	return out, ctx.Err()
-}
-func sumDuplicateCounts(counts map[string]int) int {
-	sum := 0
-	for _, n := range counts {
-		sum += n
-	}
-	return sum
 }

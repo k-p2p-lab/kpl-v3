@@ -28,18 +28,6 @@ type researchReceiverGroup struct {
 	LatencyHistogram   []analysisPoint              `json:"latencyHistogram"`
 }
 
-func (a *researchAccumulator) observeNodeGroup(node, group string) {
-	if node == "" || group == "" || a.groupConflicts[node] {
-		return
-	}
-	if previous := a.nodeGroups[node]; previous != "" && previous != group {
-		delete(a.nodeGroups, node)
-		a.groupConflicts[node] = true
-		return
-	}
-	a.nodeGroups[node] = group
-}
-
 func (a *researchAccumulator) observeGroups(observation analysisObservation) {
 	for _, graph := range observation.Graphs {
 		for i, node := range graph.Nodes {
@@ -71,11 +59,7 @@ type receiverMessageGroup struct {
 	duplicates int
 }
 
-func (a *researchAccumulator) receiverGroups(ctx context.Context, metrics *runMetricAccumulator, messages []researchMessage, observations []analysisObservation, latencySamples []propagationSample, origin time.Time) ([]researchReceiverGroup, error) {
-	return a.receiverGroupsWithWorkers(ctx, metrics, messages, observations, latencySamples, origin, analysisParallelism())
-}
-
-func (a *researchAccumulator) receiverGroupsWithWorkers(ctx context.Context, metrics *runMetricAccumulator, messages []researchMessage, observations []analysisObservation, latencySamples []propagationSample, origin time.Time, workers int) ([]researchReceiverGroup, error) {
+func (a *researchAccumulator) receiverGroups(ctx context.Context, metrics *runMetricAccumulator, messages []researchMessage, series []analysisGroupSeries, latencySamples []propagationSample, origin time.Time, workers int) ([]researchReceiverGroup, error) {
 	groups := map[string]*receiverGroupAccumulator{}
 	get := func(group string) *receiverGroupAccumulator {
 		if groups[group] == nil {
@@ -83,24 +67,11 @@ func (a *researchAccumulator) receiverGroupsWithWorkers(ctx context.Context, met
 		}
 		return groups[group]
 	}
-	// DRC / node count retains the existing snapshot-mean definition, restricted
-	// to this group's GossipSub participants. Missing snapshots remain N/A.
-	nodeCounts := map[string][]float64{}
-	for _, observation := range observations {
-		for _, group := range observation.Groups {
-			if group.Group == "" {
-				continue
-			}
-			for _, layer := range group.Layers {
-				if layer.Protocol == "gossipsub" {
-					nodeCounts[group.Group] = append(nodeCounts[group.Group], float64(layer.Nodes))
-				}
-			}
-		}
-	}
-	nodeStats := map[string]analysisStatistic{}
-	for group, counts := range nodeCounts {
-		nodeStats[group] = analysisStats(counts)
+	// DRC uses the exact GossipSub node-count mean already computed for
+	// each group's graph. Missing graph evidence remains unavailable.
+	nodeStats := make(map[string]analysisStatistic, len(series))
+	for _, group := range series {
+		nodeStats[group.Group] = group.Summary["node_count"]
 	}
 	if origin.IsZero() {
 		for _, message := range messages {
@@ -112,6 +83,9 @@ func (a *researchAccumulator) receiverGroupsWithWorkers(ctx context.Context, met
 	for _, message := range messages {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if message.LocalPublication {
+			continue
 		}
 		partition := map[string]*receiverMessageGroup{}
 		receiver := func(node string) *receiverMessageGroup {
@@ -264,8 +238,8 @@ func (a *researchAccumulator) receiverGroupsWithWorkers(ctx context.Context, met
 			}
 			sort.Slice(r.HopPDF, func(i, j int) bool { return r.HopPDF[i].X < r.HopPDF[j].X })
 		}
-		r.LatencyCDF, _ = analysisDistribution(g.latencies)
-		r.LatencyHistogram = receiverHistogram(g.latencies, low, high, len(latencySamples))
+		r.LatencyCDF = latencyCDF(g.latencies)
+		r.LatencyHistogram = latencyHistogram(g.latencies, low, high, len(latencySamples))
 		r.Overview.MessageSeries = researchMessageSeries(g.messages, origin)
 		r.Overview.ReceiversTime = cumulativePoints(g.times, float64(r.MessageCount))
 		r.Overview.ReceiversHop = cumulativePoints(g.hops, float64(r.MessageCount))
@@ -295,25 +269,4 @@ func receiverCount(counts map[float64]float64) float64 {
 		total += count
 	}
 	return total
-}
-
-// Use the exact same bins as the whole-run histogram, so side-by-side bars
-// compare counts over identical intervals without interpolating measurements.
-func receiverHistogram(values []float64, low, high float64, total int) []analysisPoint {
-	if len(values) == 0 {
-		return []analysisPoint{}
-	}
-	count := min(30, max(1, int(math.Ceil(math.Sqrt(float64(total))))))
-	width := (high - low) / float64(count)
-	if width == 0 {
-		return []analysisPoint{{X: low, Y: float64(len(values))}}
-	}
-	out := make([]analysisPoint, count)
-	for i := range out {
-		out[i].X = low + (float64(i)+.5)*width
-	}
-	for _, value := range values {
-		out[min(count-1, max(0, int((value-low)/width)))].Y++
-	}
-	return out
 }

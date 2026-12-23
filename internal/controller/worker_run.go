@@ -78,14 +78,15 @@ type workerAgentCall struct {
 	Output                bool
 }
 type workerDomainError struct {
-	Message       string        `json:"message"`
-	Kind          string        `json:"kind,omitempty"`
-	Remaining     int           `json:"remaining,omitempty"`
-	WorkerPending bool          `json:"workerPending,omitempty"`
-	Canceled      bool          `json:"canceled,omitempty"`
-	Deadline      bool          `json:"deadline,omitempty"`
-	After         time.Duration `json:"after,omitempty"`
-	Status        int           `json:"status,omitempty"`
+	Message           string        `json:"message"`
+	Kind              string        `json:"kind,omitempty"`
+	Remaining         int           `json:"remaining,omitempty"`
+	WorkerPending     bool          `json:"workerPending,omitempty"`
+	CreateInterrupted bool          `json:"createInterrupted,omitempty"`
+	Canceled          bool          `json:"canceled,omitempty"`
+	Deadline          bool          `json:"deadline,omitempty"`
+	After             time.Duration `json:"after,omitempty"`
+	Status            int           `json:"status,omitempty"`
 }
 type workerReply struct {
 	Value json.RawMessage    `json:"value,omitempty"`
@@ -267,6 +268,7 @@ func encodeWorkerError(err error) *workerDomainError {
 	switch {
 	case errors.As(err, &uncertain):
 		e.Kind = "uncertain"
+		e.CreateInterrupted = !e.Canceled && retryableCreateTransport(err)
 	case errors.As(err, &deferred):
 		e.Kind = "deferred"
 		e.After = deferred.after
@@ -300,6 +302,9 @@ func (e *workerDomainError) decode() error {
 	err := errors.Join(causes...)
 	switch e.Kind {
 	case "uncertain":
+		if e.CreateInterrupted {
+			err = &interruptedCreateResponse{err}
+		}
 		return &uncertainNodeCreateError{err}
 	case "deferred":
 		return &agentAdmissionDeferredError{after: e.After, reason: e.Message}
@@ -551,21 +556,11 @@ func (c *runWorkerClient) publishSummary(ctx context.Context) error {
 	c.journalMu.Lock()
 	defer c.journalMu.Unlock()
 	now := time.Now().UTC()
-	metrics, histograms := c.accumulator.livePrometheusSummary(c.runID, now)
-	summary := runWorkerSummary{RunID: c.runID, Metrics: metrics, At: now, Cursor: c.offset, EventRevision: c.eventRevision}
-	for key, histogram := range histograms {
-		row := workerHistogram{AgentID: key.agentID, Topic: key.topic, Count: histogram.count, Sum: histogram.sum}
-		for _, bound := range propagationBounds {
-			row.Buckets = append(row.Buckets, histogram.buckets[bound])
-		}
-		summary.Histograms = append(summary.Histograms, row)
-	}
+	summary := makeRunWorkerSummary(c.accumulator, c.runID, now, c.offset)
+	summary.EventRevision = c.eventRevision
+	// The parent serves the dashboard without replaying the worker journal.
 	c.accumulator.dataMu.RLock()
-	for _, publication := range c.accumulator.window.publications {
-		if publication.deadline.After(now) && (summary.NextRefreshAt.IsZero() || publication.deadline.Before(summary.NextRefreshAt)) {
-			summary.NextRefreshAt = publication.deadline
-		}
-	}
+	summary.Metrics = c.accumulator.withCurrentRates(summary.Metrics, now)
 	c.accumulator.dataMu.RUnlock()
 	return c.call(ctx, "summary", summary, nil)
 }

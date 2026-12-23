@@ -109,9 +109,7 @@ type PubSub struct {
 	newPeersMx     sync.Mutex
 	newPeersPend   map[peer.ID]struct{}
 
-	// The event loop tracks outbound stream attempts. A true value means
-	// another identification arrived during the attempt.
-	opening       map[peer.ID]bool
+	// A result is valid only for the queue that started the attempt.
 	newPeerStream chan peerStreamResult
 
 	// a notification channel for when our peers die
@@ -277,7 +275,6 @@ func NewPubSub(ctx context.Context, h host.Host, rt PubSubRouter, opts ...Option
 		incoming:              make(chan *RPC, 32),
 		newPeers:              make(chan struct{}, 1),
 		newPeersPend:          make(map[peer.ID]struct{}),
-		opening:               make(map[peer.ID]bool),
 		newPeerStream:         make(chan peerStreamResult),
 		peerDead:              make(chan struct{}, 1),
 		peerDeadPend:          make(map[peer.ID]struct{}),
@@ -582,7 +579,6 @@ func (p *PubSub) processLoop(ctx context.Context) {
 			queue.Close()
 		}
 		p.peers = nil
-		p.opening = nil
 		p.topics = nil
 		if gs, ok := p.rt.(*GossipSubRouter); ok && gs.meshFrozen {
 			gs.mesh = nil
@@ -608,15 +604,10 @@ func (p *PubSub) processLoop(ctx context.Context) {
 				continue
 			}
 
-			recheck := p.opening[pid]
-			delete(p.opening, pid)
 			if s == nil {
+				// A failed negotiation is not a new peer notification.
 				q.Close()
 				delete(p.peers, pid)
-				if recheck {
-					// Reapply the normal connectivity and blacklist checks.
-					p.notifyNewPeer(pid)
-				}
 				continue
 			}
 
@@ -694,7 +685,6 @@ func (p *PubSub) processLoop(ctx context.Context) {
 			if ok {
 				q.Close()
 				delete(p.peers, pid)
-				delete(p.opening, pid)
 				for t, tmap := range p.topics {
 					if _, ok := tmap[pid]; ok {
 						delete(tmap, pid)
@@ -730,9 +720,6 @@ func (p *PubSub) handlePendingPeers() {
 		}
 
 		if _, ok := p.peers[pid]; ok {
-			if _, pending := p.opening[pid]; pending {
-				p.opening[pid] = true
-			}
 			log.Debug("already have connection to peer: ", pid)
 			continue
 		}
@@ -745,7 +732,6 @@ func (p *PubSub) handlePendingPeers() {
 		rpcQueue := newRpcQueue(p.peerOutboundQueueSize)
 		rpcQueue.Push(p.getHelloPacket(), true)
 		p.peers[pid] = rpcQueue
-		p.opening[pid] = false
 		go p.handleNewPeer(p.ctx, pid, rpcQueue)
 	}
 }
@@ -770,7 +756,6 @@ func (p *PubSub) handleDeadPeers() {
 
 		q.Close()
 		delete(p.peers, pid)
-		delete(p.opening, pid)
 
 		for t, tmap := range p.topics {
 			if _, ok := tmap[pid]; ok {
@@ -794,7 +779,6 @@ func (p *PubSub) handleDeadPeers() {
 			rpcQueue := newRpcQueue(p.peerOutboundQueueSize)
 			rpcQueue.Push(p.getHelloPacket(), true)
 			p.peers[pid] = rpcQueue
-			p.opening[pid] = false
 			go p.handleNewPeerWithBackoff(p.ctx, pid, backoffDelay, rpcQueue)
 		}
 	}

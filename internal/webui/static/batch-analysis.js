@@ -13,6 +13,18 @@
     }
     return data.excluded == null ? { ...data, excluded: [] } : data;
   }
+  function selectPeerGroup(data, group) {
+    if (group == null) return data;
+    const runs = [], absentRunIds = [];
+    for (const original of data.runs) {
+      const run = R.selectPeerGroup(original, group);
+      if (run) runs.push(run);
+      else absentRunIds.push(original.result.id);
+    }
+    if (!runs.length) return null;
+    const summary = data.groupSummaries?.find(row => row.group === group)?.summary || {};
+    return { ...data, peerGroup: group, runs, summary, absentRunIds };
+  }
   function points(input) {
     const map = new Map();
     for (const p of input || []) if (finite(p.x)) {
@@ -109,13 +121,15 @@
         chartMap.get(chart.id).push(chart);
       }
     }
-    const source = `${data.name || data.batchId} · Batch ${data.batchId} · ${data.runs.length}/${data.expectedRuns} completed runs`;
+    const scope = data.peerGroup == null ? "" : R.receiverGroupLabel({ group: data.peerGroup }) + " · ";
+    const source = `${scope}${data.name || data.batchId} · Batch ${data.batchId} · ${data.runs.length}/${data.expectedRuns} completed runs`;
     const charts = [...chartMap.values()].map(copies => {
       const base = copies[0], names = [...new Set(copies.flatMap(c => c.series.map(s => s.name)))];
       const isCDF = cumulativeIDs.has(base.id), timeSeries = /Elapsed|elapsed/.test(base.xLabel || "");
       const mode = isCDF ? "cdf" : base.mode === "bar" ? "discrete" : base.mode === "step" ? "step" : "line";
       let note = "Equal weight per run; shaded ranges show ±1 between-run sample SD. Missing evidence is excluded; n in CSV is the contributing run count. One run has no sample SD.";
       if (copies.some(c => c.series.some(s => s.name.startsWith("Group: ") || s.name === "Unknown Group"))) note += " Receiver groups are matched by name across runs; absent groups are excluded, while measured zero receipts contribute zero. Each group uses its own eligible receiver denominator.";
+      if (scope && /^graph-(diameter|shortest_path_length|assortativity|modularity|connected_pair_fraction)-/.test(base.id)) note += " Only edges with both endpoints in this group are included.";
       if (timeSeries) note += " Time is relative to each run start; lines interpolate within observed segments, steps hold within recorded intervals. No extrapolation beyond each series; at most 720 displayed time points.";
       if (base.id === "latency-distribution") note += " Common 30-bin histogram; source-bin counts are distributed uniformly over overlapping bins. Count mass is preserved; within-bin locations are approximate.";
       if (base.id === "degree-student-t") note += " Mean of individual fitted densities, not a refit of pooled samples.";
@@ -151,7 +165,7 @@
     }
     const panels = charts.filter(c => ["research-propagationCDF", "research-duplicateCDF"].includes(c.id));
     if (panels.length === 2) charts.push({ id: "propagation-duplicate-panels", title: "Propagation and duplicate accumulation · run mean", panels, series: [], source });
-    return charts.map(chart => R.formatChart({ ...chart, category: chart.category || chart.protocol || "gossipsub" }));
+    return charts.map(chart => R.formatChart({ ...chart, ...(data.peerGroup == null ? {} : { peerGroup: data.peerGroup }), category: chart.category || chart.protocol || "gossipsub" }));
   }
   const metricLabels = { "metrics.averageLatencyMs": "Mean first-delivery latency (ms)", "metrics.p95LatencyMs": "Mean of run P95 latency (ms)", "metrics.reachability": "Continuous-session delivery ratio", "metrics.stableCoverage": "Stable coverage", "metrics.initialDeliveryRatio": "Initial delivery ratio", "metrics.averageDuplicates": "Mean duplicate copies", "bandwidth.sentBytes": "Sent stream bytes", "bandwidth.receivedBytes": "Received stream bytes" };
   function label(key) {
@@ -164,9 +178,10 @@
       rows: Object.entries(summary).filter(([key]) => summaryCategory(key) === category).sort(([a], [b]) => label(a).localeCompare(label(b))),
     })).filter(group => group.rows.length);
   }
-  function summaryCSV(summary) {
+  function summaryCSV(summary, group) {
+    const scope = group == null ? [] : [R.receiverGroupLabel({ group })];
     const quote = value => '"' + String(value ?? "").replaceAll('"', '""') + '"';
-    return [["metric", "label", "mean", "sample_sd", "n"], ...Object.entries(summary).sort(([a], [b]) => a.localeCompare(b)).map(([key, stat]) => [key, label(key), stat.average, stat.deviation, stat.count])].map(row => row.map(quote).join(",")).join("\n") + "\n";
+    return [["metric", "label", "mean", "sample_sd", "n", ...(scope.length ? ["peer_group"] : [])], ...Object.entries(summary).sort(([a], [b]) => a.localeCompare(b)).map(([key, stat]) => [key, label(key), stat.average, stat.deviation, stat.count, ...scope])].map(row => row.map(quote).join(",")).join("\n") + "\n";
   }
   function description(data) {
     const excluded = (data.excluded ?? []).map(r => `Run ${r.iteration || r.id}: ${r.state}`).join("; ");
@@ -175,13 +190,13 @@
   function reliabilityMarkup(data, escape) {
     const r = data.reliability;
     if (!r) return "";
-    const metrics = `${r.attempts} started attempts · ${r.failed} failed (${(100 * r.failedAttemptRate).toFixed(1)}%) · ${r.canceled} canceled · ${r.interrupted} interrupted · ${r.retries} retries`;
+    const metrics = `${data.peerGroup == null ? "" : "Entire batch · "}${r.attempts} started attempts · ${r.failed} failed (${(100 * r.failedAttemptRate).toFixed(1)}%) · ${r.canceled} canceled · ${r.interrupted} interrupted · ${r.retries} retries`;
     const environments = (r.environments || []).map((group, i) => {
       const agents = (group.agents || []).map(a => escape(`${a.id}: ${a.peerImage || "image unknown"}, capacity ${a.capacity}`)).join("; ");
       return `<li>Environment ${i + 1}: ${group.runIds.length} runs · ${escape(group.controllerVersion || "Controller version unknown")} · ${agents || "No recorded Agents"}</li>`;
     }).join("");
     return `<p class="dialog-help">${escape(metrics)}. Failure rate uses all recorded started attempts, including retries. Never-started queued runs are excluded.</p>${(r.warnings || []).map(w => `<p class="result-integrity">${escape(w)}</p>`).join("")}<details><summary>Execution environments · ${(r.environments || []).length}</summary><ul class="result-environments">${environments}</ul><p class="dialog-help">Recorded versions, Agent instances, images and capacities do not capture every change in host load or network conditions.</p></details>`;
   }
-  const exported = { reliabilityMarkup, validate, average, valueAt, commonHistograms, build, label, summaryGroups, summaryCSV, description };
+  const exported = { reliabilityMarkup, validate, selectPeerGroup, average, valueAt, commonHistograms, build, label, summaryGroups, summaryCSV, description };
   if (typeof module !== "undefined" && module.exports) module.exports = exported; else root.KPLBatchAnalysis = exported;
 })(globalThis);

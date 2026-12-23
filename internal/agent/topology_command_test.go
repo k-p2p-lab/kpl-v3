@@ -196,23 +196,37 @@ func TestTopologyProxyRechecksGenerationAfterNetworkWithoutHoldingLock(t *testin
 
 func TestTopologyProxyPreservesRetryablePeerStatus(t *testing.T) {
 	id := topologyProxyTestID(t)
-	for _, testCase := range []struct {
-		name   string
-		status int
-		body   string
-		want   int
-	}{
-		{"peer timeout", http.StatusGatewayTimeout, "waiting for topology subscriptions", http.StatusGatewayTimeout},
-		{"peer unavailable", http.StatusServiceUnavailable, "router is stopping", http.StatusServiceUnavailable},
-		{"plan conflict", http.StatusConflict, "context deadline exceeded", http.StatusBadGateway},
-		{"invalid plan", http.StatusBadRequest, "invalid topology request", http.StatusBadGateway},
-		{"internal failure", http.StatusInternalServerError, "temporary", http.StatusBadGateway},
-		{"malformed acknowledgement", http.StatusOK, "context deadline exceeded", http.StatusBadGateway},
-	} {
+	type response struct {
+		name      string
+		status    int
+		body      string
+		want      int
+		shortBody bool
+	}
+	cases := []response{
+		{"peer timeout", http.StatusGatewayTimeout, "waiting for topology subscriptions", http.StatusGatewayTimeout, false},
+		{"peer unavailable", http.StatusServiceUnavailable, "router is stopping", http.StatusServiceUnavailable, false},
+		{"plan conflict", http.StatusConflict, "context deadline exceeded", http.StatusBadGateway, false},
+		{"invalid plan", http.StatusBadRequest, "invalid topology request", http.StatusBadGateway, false},
+		{"internal failure", http.StatusInternalServerError, "temporary", http.StatusBadGateway, false},
+		{"malformed acknowledgement", http.StatusOK, "context deadline exceeded", http.StatusBadGateway, false},
+		{"empty acknowledgement", http.StatusOK, "", http.StatusServiceUnavailable, false},
+		{"truncated acknowledgement", http.StatusOK, `{"nodeId":`, http.StatusServiceUnavailable, false},
+		{"interrupted conflict", http.StatusConflict, "plan changed", http.StatusBadGateway, true},
+		{"interrupted timeout", http.StatusGatewayTimeout, "deadline", http.StatusGatewayTimeout, true},
+		{"interrupted success", http.StatusOK, `{"nodeId":`, http.StatusServiceUnavailable, true},
+	}
+	respond := func(w http.ResponseWriter, tc response) {
+		if tc.shortBody {
+			w.Header().Set("Content-Length", "512")
+		}
+		w.WriteHeader(tc.status)
+		_, _ = w.Write([]byte(tc.body))
+	}
+	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(testCase.status)
-				_, _ = w.Write([]byte(testCase.body))
+				respond(w, testCase)
 			}))
 			defer endpoint.Close()
 			proc := meshFreezeTestProcess(endpoint.URL)
@@ -229,6 +243,55 @@ func TestTopologyProxyPreservesRetryablePeerStatus(t *testing.T) {
 			}
 		})
 	}
+	t.Run("worker", func(t *testing.T) {
+		s, dockerLog := newContainerTestServer(t, map[string]string{"HANG": "wait"})
+		s.config.RunWorkerFactory = agentRunProcessFactory()
+		workerControllerFixture(t, s)
+		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var request model.TopologyRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				return
+			}
+			for _, tc := range cases {
+				if request.TopologyID == tc.name {
+					respond(w, tc)
+					return
+				}
+			}
+			t.Errorf("unexpected topology ID %q", request.TopologyID)
+		}))
+		defer endpoint.Close()
+		freeze := true
+		if _, err := s.createNode(t.Context(), model.CreateNodeRequest{
+			ID: "node", RunID: "run", Generation: 2, Group: "workers", Type: "full",
+			Config: model.NodeConfig{GossipSub: model.GossipSubConfig{MeshFreeze: &freeze}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitDockerCall(t, dockerLog, "wait")
+		s.mu.Lock()
+		proc := s.processes["node"]
+		proc.apiURL = endpoint.URL
+		s.mu.Unlock()
+		s.syncRunWorkerNode(proc)
+		if err := s.updateNode(model.Node{ID: "node", RunID: "run", State: model.NodeReady, PeerID: id, LastSeen: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range cases {
+			request := topologyProxyRequest("prepare")
+			request.TopologyID = tc.name
+			body, _ := json.Marshal(request)
+			w := httptest.NewRecorder()
+			s.handleTopology(w, httptest.NewRequest(http.MethodPost, "/api/v1/nodes/node/topology", bytes.NewReader(body)), "node")
+			if w.Code != tc.want {
+				t.Errorf("%s via Run worker: status=%d, want=%d: %s", tc.name, w.Code, tc.want, w.Body)
+			}
+		}
+		if response := drainAgentRunForTest(t, s, "run"); response.Code != http.StatusNoContent {
+			t.Fatalf("drain: %d %s", response.Code, response.Body)
+		}
+	})
 }
 
 func TestTopologyProxyClassifiesTransportFailureAndAllowsPeerResponseBudget(t *testing.T) {

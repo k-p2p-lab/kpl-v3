@@ -7,6 +7,7 @@
     status,
     onJob,
     getData,
+    getPeerGroup = () => null,
     escape,
   }) {
     const $ = (id) => doc.querySelector(`#${id}`),
@@ -253,6 +254,14 @@
                   "A selected analysis changed. Generate comparison again.",
                 );
             }
+          const group = getPeerGroup();
+          if (group != null) {
+            for (const entry of selected) {
+              const scoped = R.selectPeerGroup(entry.analysis, group);
+              if (!scoped) throw new Error(`${entry.name} has no measurements for ${R.receiverGroupLabel({ group })}. Adjust the selection or choose All Peers.`);
+              entry.analysis = scoped;
+            }
+          }
           const weights = $("researchWeights").value.split(",").map(Number),
             predictions = [];
           for (const line of $("researchPredictions")
@@ -284,6 +293,7 @@
             predictions,
           };
           await render(C.buildCharts(selected, opts), "comparison", {
+            ...(group == null ? {} : { peerGroup: group }),
             entries: selected.map(
               ({ analysis, series, case: label, params }) => ({
                 analysis,
@@ -303,8 +313,9 @@
           const data = getData();
           if (!data) throw new Error("Complete this result analysis first.");
           await render(
-            R.messageCharts(data, Number($("researchMessage").value)),
+            R.messageCharts(data, Number($("researchMessage").value), getPeerGroup()),
             `${data.result.id}-message`,
+            getPeerGroup() == null ? undefined : { peerGroup: getPeerGroup() },
           );
         }),
     );
@@ -315,8 +326,9 @@
           const data = getData();
           if (data)
             await render(
-              root.KPLResultImages.buildCharts(data),
+              root.KPLResultImages.buildCharts(R.selectPeerGroup(data, getPeerGroup())),
               data.result.id,
+              getPeerGroup() == null ? undefined : { peerGroup: getPeerGroup() },
             );
         }),
     );
@@ -341,7 +353,7 @@
         $("researchMessage").innerHTML = messages
           .map(
             (m, i) =>
-              `<option value="${i}">${escape(`${m.topic} / ${m.id}`)}</option>`,
+              `<option value="${i}">${escape(`${m.topic} / ${m.id}${m.localPublication ? " (local only)" : ""}`)}</option>`,
           )
           .join("");
         $("drawResearchMessage").disabled = !messages.length;

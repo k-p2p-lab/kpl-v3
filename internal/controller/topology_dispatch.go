@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,7 +25,7 @@ func defaultTopologyPhaseTimeout(targets int) time.Duration {
 }
 
 type topologyAgentError struct {
-	status  int
+	status  int // zero if the Run broker received no complete response
 	message string
 }
 
@@ -44,11 +45,12 @@ func retryTopologyPrepare(err error) bool {
 	}
 	var remote *topologyAgentError
 	if errors.As(err, &remote) {
-		return remote.status == http.StatusServiceUnavailable || remote.status == http.StatusGatewayTimeout
+		return remote.status == 0 || remote.status == http.StatusServiceUnavailable || remote.status == http.StatusGatewayTimeout
 	}
 	var networkErr net.Error
 	var requestErr *url.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkErr) || errors.As(err, &requestErr)
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.As(err, &networkErr) || errors.As(err, &requestErr)
 }
 
 type topologyDispatchStats struct {

@@ -46,7 +46,13 @@ func (s *Server) handleMeshFreeze(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if err := s.pubsub.FreezeMesh(ctx); err != nil {
+	// A completed freeze must never race a pending topology dial.
+	err := s.topology.gate.acquire(ctx)
+	if err == nil {
+		defer s.topology.gate.release()
+		err = s.pubsub.FreezeMesh(ctx)
+	}
+	if err != nil {
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, pubsub.ErrMeshFreezeDisabled) || errors.Is(err, pubsub.ErrMeshFreezeUnsupported) {
 			status = http.StatusConflict

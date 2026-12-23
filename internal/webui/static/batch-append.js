@@ -54,7 +54,7 @@
     $("#appendBatchForm").addEventListener("submit", event => { event.preventDefault(); void save(); });
     cancel.addEventListener("click", () => { if (!busy) dialog.close(); });
     dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
-    dialog.addEventListener("close", () => { batch = null; });
+    dialog.addEventListener("close", () => { if (!dialog.open) batch = null; });
     return {open, save};
   }
   let ui;

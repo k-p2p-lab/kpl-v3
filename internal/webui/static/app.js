@@ -2,6 +2,7 @@ const $ = (selector) => document.querySelector(selector);
 const state = {
   snapshot: null, stream: null, streamSnapshot: null, streamPageHidden: false, reconnectTimer: null, snapshotRenderTimer: null,
   streamWatchdogTimer: null, streamAuthAbort: null, streamFailures: 0,
+  metricRunID: "", metricGroup: null,
   savedResults: null, resultsLoading: false, resultsError: "",
   resultQuery: "", resultStatus: "all",
   agentSettingsID: null, agentSettingsSaving: false, agentsRefreshing: false,
@@ -292,8 +293,9 @@ function bandwidthMetricView(bandwidth) {
   };
 }
 
-function renderBandwidthMetrics(bandwidth) {
+function renderBandwidthMetrics(bandwidth, unavailable = false) {
   const view = bandwidthMetricView(bandwidth);
+  if (unavailable) view.rejected = "Rejected samples: N/A";
   for (const [id, key] of Object.entries({bandwidthSendMetric:"send", bandwidthReceiveMetric:"receive", bandwidthSendTotal:"sent", bandwidthReceiveTotal:"received", bandwidthQualityMetric:"quality", bandwidthSessionsMetric:"sessions", bandwidthSampleMetric:"sample", bandwidthRejectedMetric:"rejected"})) {
     setText($(`#${id}`), view[key]);
   }
@@ -303,24 +305,25 @@ function sessionMetrics(metrics) {
   return metrics?.definition === "session-window-v1" ? metrics : {};
 }
 
-function deliveryMetricView(metrics) {
+function deliveryMetricView(metrics, unavailable = false, grouped = false) {
   metrics = sessionMetrics(metrics);
-  const n = (key) => formatNumber(metrics[key]);
-  const compact = (key) => Number(metrics[key] || 0).toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 });
+  const n = (key) => unavailable ? "N/A" : formatNumber(metrics[key]);
+  const compact = (key) => unavailable ? "N/A" : Number(metrics[key] || 0).toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 });
+  const windows = (metrics.deliveryWindows || []).join(", ") || (metrics.definition && !grouped ? "Awaiting publication" : "N/A");
   const coverageUpper = Number.isFinite(Number(metrics.stableCoverageUpperBound)) ? metrics.stableCoverageUpperBound : metrics.stableCoverage;
   return {
     label: "Continuous-session delivery",
     primary: ratioRange(metrics.deliveryRatioAvailable, metrics.reachability, metrics.deliveryRatioUpperBound, metrics.unknownDeliveries),
     primaryDetail: `On time: ${n("eligibleDeliveries")} / ${n("expectedDeliveries")} stable pairs`,
-    progress: `Windows: ${(metrics.deliveryWindows || []).join(", ") || (metrics.definition ? "Awaiting publication" : "N/A")} · Mature: ${n("finalizedPublications")} · Pending: ${n("pendingPublications")}`,
+    progress: `Windows: ${windows}${grouped ? " · Published by this group" : ""} · Mature: ${n("finalizedPublications")} · Pending: ${n("pendingPublications")}`,
     initial: ratioRange(metrics.initialDeliveryRatioAvailable, metrics.initialDeliveryRatio, metrics.initialDeliveryRatioUpperBound, metrics.initialUnknownDeliveries),
     initialDetail: `On time: ${n("initialEligibleDeliveries")} / ${n("initialExpectedDeliveries")} known starting pairs`,
     coverage: ratioRange(metrics.stableCoverageAvailable, metrics.stableCoverage, coverageUpper, metrics.continuityUnknownPairs),
     coverageDetail: `Stable: ${n("expectedDeliveries")} / ${n("initialExpectedDeliveries")} known starting pairs · Departed: ${n("departedPairs")}`,
     observationSummary: `${compact("unknownDeliveries")} / ${compact("continuityUnknownPairs")} / ${compact("publicationAvailabilityUnknownPairs")}`,
-    observation: `${n("unknownDeliveries")} receipt unknown · ${n("continuityUnknownPairs")} continuity unknown · ${n("publicationAvailabilityUnknownPairs")} start unknown`,
+    observation: `${metrics.measurementIncomplete ? "Incomplete evidence · " : ""}${n("unknownDeliveries")} receipt unknown · ${n("continuityUnknownPairs")} continuity unknown · ${n("publicationAvailabilityUnknownPairs")} start unknown`,
     outcomes: `Known missed: ${n("missedDeliveries")} · Observed late: ${n("lateDeliveries")}`,
-    note: measurementHelp,
+    note: grouped ? "Windows include the group’s own publications and completed windows evaluated for its receivers. " + measurementHelp : measurementHelp,
   };
 }
 
@@ -572,33 +575,85 @@ function setupDashboardTabHandling() {
   });
 }
 
+// Use null for all Peers. The empty string is reserved for observations
+// whose group is missing or conflicted, including in old partial logs.
+function liveMetricScope(snapshot, nodes, all, graphIncluded) {
+  const runID = all.runId || "";
+  if (state.metricRunID !== runID) {
+    state.metricRunID = runID;
+    state.metricGroup = null;
+  }
+  const groups = (all.peerGroups || []).filter(row => typeof row.group === "string" && row.metrics?.runId === runID);
+  const counts = (snapshot.topology?.peerGroups || []).filter(row => row.runId === runID);
+  const names = new Set(groups.map(row => row.group));
+  for (const row of counts) if (row.group) names.add(row.group);
+  // While a new summary is in flight, retain the selection without replacing
+  // its measurements with Run totals.
+  const group = state.metricGroup;
+  if (group !== null) names.add(group);
+  const selector = $("#livePeerGroup");
+  if (selector) {
+    const options = [...names].sort().map(name =>
+      `<option value="g:${escapeHTML(name)}">${escapeHTML(name || "Unknown group")}</option>`);
+    setHTML(selector, '<option value="">All peers</option>' + options.join(""));
+    const value = group === null ? "" : "g:" + group;
+    if (selector.value !== value) selector.value = value;
+    selector.disabled = names.size === 0;
+    if (selector.parentElement) selector.parentElement.hidden = names.size === 0;
+  }
+  if (group === null) return {
+    group, metrics: all, population: snapshot.topology || peerPopulation(nodes),
+  };
+  const members = nodes.filter(node => node.runId === runID && (node.group || "") === group);
+  const population = counts.find(row => row.group === group) ||
+    (graphIncluded || counts.length || snapshot.topology?.total === 0 ? peerPopulation(members) : null);
+  return {
+    group, metrics: groups.find(row => row.group === group)?.metrics, population,
+    ids: new Set(members.map(node => node.id)),
+  };
+}
+
+function selectLivePeerGroup(value) {
+  state.metricGroup = value === "" ? null : value.slice(2);
+  if (state.snapshot) render(state.snapshot);
+}
+
 function render(snapshot) {
   const agents = snapshot.agents || [];
   const graphIncluded = state.topology?.enabled !== false && !state.topology?.loading && snapshot.topology?.included !== false;
   const {nodes, edges} = graphIncluded ? topologyData(snapshot.nodes || [], snapshot.edges || [], agents) : {nodes: [], edges: []};
   const metricRun = (snapshot.experiments || []).find((run) => run.id === snapshot.metrics?.runId);
   // Snapshots retain final summaries; the carousel shows only a running run.
-  const metrics = metricRun?.state === "running" ? snapshot.metrics : {};
+  const scope = liveMetricScope(snapshot, nodes, metricRun?.state === "running" ? snapshot.metrics : {}, graphIncluded);
+  const metrics = scope.metrics || {};
+  const unavailable = !scope.metrics;
+  const count = value => unavailable ? "N/A" : formatNumber(value);
   const measurement = sessionMetrics(metrics);
   const metricIteration = metricRun?.repetitions > 1 ? ` · Run ${formatNumber(metricRun.iteration)} of ${formatNumber(metricRun.repetitions)}` : "";
-  setText($("#messageMetricsScope"), metrics.runId
-    ? `Run metrics: ${metricRun?.name ? `${metricRun.name} · ` : ""}${metrics.runId}${metricIteration}`
+  setText($("#messageMetricsScope"), state.metricRunID
+    ? `Run metrics: ${metricRun?.name ? `${metricRun.name} · ` : ""}${state.metricRunID}${metricIteration}${scope.group === null ? "" : " · " + (scope.group || "Unknown group")}${unavailable ? " · No group measurements" : ""}`
     : "Run metrics: No run selected");
   rememberAgents([...agents.map((agent) => agent.id), ...nodes.map((node) => node.agentId), ...(snapshot.workQueue || []).map(item => item.workerAgentId)]);
   const online = agents.filter((agent) => agent.state === "online").length;
   const capacity = agents.filter((agent) => agent.state === "online" && !agent.disabled).reduce((sum, agent) => sum + Math.max(0, agent.capacity - agent.activeNodes), 0);
-  const population = snapshot.topology || peerPopulation(nodes);
+  const population = scope.population;
+  const links = graphIncluded ? filterTopologyEdges(nodes, edges, {transport:true}) : [];
+  // An internal link counts once. Each endpoint group sees a cross-group
+  // link once, without changing the graph displayed in Network Overview.
+  const linkCount = scope.ids ? links.filter(edge => scope.ids.has(edge.source) || scope.ids.has(edge.target)).length : links.length;
+  const peerScope = $("#peerMetricScope");
+  if (peerScope) setText(peerScope, scope.group === null ? "Cluster" : "Peer group");
   setText($("#agentMetric"), `${online} / ${agents.length}`);
   setText($("#capacityMetric"), `Available slots: ${formatNumber(capacity)}`);
-  setText($("#peerMetric"), formatNumber(population.ready));
-  setText($("#peerPopulationMetric"), `Topology: ${formatNumber(population.total)} · Starting: ${formatNumber(population.starting)}`
+  setText($("#peerMetric"), population ? formatNumber(population.ready) : "N/A");
+  setText($("#peerPopulationMetric"), !population ? "Topology: N/A" : `Topology: ${formatNumber(population.total)} · Starting: ${formatNumber(population.starting)}`
     + (population.other ? ` · Other: ${formatNumber(population.other)}` : ""));
   setText($("#connectionMetric"), graphIncluded
-    ? `Transport links: ${formatNumber(filterTopologyEdges(nodes, edges, { transport: true }).length)}`
+    ? `Transport links: ${formatNumber(linkCount)}`
     : state.topology?.enabled === false ? "Transport links: N/A · Overview off" : "Transport links: N/A · Loading topology");
   setText($("#latencyMetric"), measurement.latencySamples > 0 ? `${formatNumber(measurement.p95LatencyMs, 1)} ms` : "N/A");
   setText($("#averageLatencyMetric"), measurement.latencySamples > 0 ? `Average: ${formatNumber(measurement.averageLatencyMs, 1)} ms · Samples: ${formatNumber(measurement.latencySamples)}` : "No eligible latency samples");
-  const delivery = deliveryMetricView(metrics);
+  const delivery = deliveryMetricView(metrics, unavailable, scope.group !== null);
   setText($("#reachLabel"), delivery.label);
   setText($("#reachMetric"), delivery.primary);
   setText($("#deliveryMetric"), delivery.primaryDetail);
@@ -611,11 +666,11 @@ function render(snapshot) {
   setText($("#observationSummaryMetric"), delivery.observationSummary);
   setText($("#outcomesMetric"), delivery.outcomes);
   setText($("#measurementNote"), delivery.note);
-  setText($("#eventTotalsMetric"), `Published: ${formatNumber(metrics.published)} · Delivered: ${formatNumber(metrics.delivered)}`);
+  setText($("#eventTotalsMetric"), `Published: ${count(metrics.published)} · Delivered: ${count(metrics.delivered)}`);
   setText($("#duplicateMetric"), measurement.duplicateSamples > 0 ? formatNumber(measurement.averageDuplicates, 2) : "N/A");
-  setText($("#duplicateSamplesMetric"), `Eligible duplicates: ${formatNumber(measurement.eligibleDuplicates)} · Delivered pairs: ${formatNumber(measurement.duplicateSamples)}`);
-  setText($("#duplicateTotalMetric"), `All duplicate events: ${formatNumber(metrics.duplicates)}`);
-  renderBandwidthMetrics(metrics.bandwidth);
+  setText($("#duplicateSamplesMetric"), `Eligible duplicates: ${count(measurement.eligibleDuplicates)} · Delivered pairs: ${count(measurement.duplicateSamples)}`);
+  setText($("#duplicateTotalMetric"), `All duplicate events: ${count(metrics.duplicates)}`);
+  renderBandwidthMetrics(metrics.bandwidth, unavailable);
   setText($("#updatedAt"), new Date(snapshot.generatedAt).toLocaleTimeString("en-US"));
   renderRuns(snapshot.experiments || []);
   renderAgents(agents);
@@ -781,10 +836,6 @@ function formatResultTime(value) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "—";
   return date.toLocaleString("en-US", { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-}
-
-function formatScenarioID(value) {
-  return value.length > 18 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
 }
 
 function formatScenarioListDate(value) {
@@ -2923,6 +2974,7 @@ function showToast(message) {
 }
 
 $("#scenarioText").value = defaultScenario;
+$("#livePeerGroup")?.addEventListener("change", event => selectLivePeerGroup(event.target.value));
 try { localStorage.removeItem("kpl-api-token"); } catch { /* Legacy credential cleanup. */ }
 $("#logout").addEventListener("click", logout);
 window.addEventListener("pageshow", event => {
@@ -3124,7 +3176,7 @@ $("#deleteResultDialog").addEventListener("cancel", (event) => {
   if (state.deletingResultId) event.preventDefault();
 });
 $("#deleteResultDialog").addEventListener("close", () => {
-  if (!state.deletingResultId) {
+  if (!$("#deleteResultDialog").open && !state.deletingResultId) {
     state.pendingDelete = null;
   }
 });
@@ -3133,7 +3185,7 @@ $("#confirmLibraryDelete").addEventListener("click", confirmLibraryDeletion);
 $("#cancelLibraryDelete").addEventListener("click", () => { if (!state.libraryDeleting) $("#libraryDeleteDialog").close(); });
 $("#libraryDeleteDialog").addEventListener("cancel", event => { if (state.libraryDeleting) event.preventDefault(); });
 $("#libraryDeleteDialog").addEventListener("close", () => {
-  if (state.libraryDeleting) return;
+  if ($("#libraryDeleteDialog").open || state.libraryDeleting) return;
   const scope = state.pendingLibraryDeletion?.scope || state.libraryDeleteScope;
   state.pendingLibraryDeletion = null;
   focusLibrarySelectionTools(scope);

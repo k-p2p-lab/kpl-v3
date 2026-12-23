@@ -127,6 +127,15 @@ phases:
   - {action: join, group: selected, profile: baseline, count: 1}
 `
 
+func TestProfileScheduleInLaterVersions(t *testing.T) {
+	for _, version := range []string{"4", "5"} {
+		data := strings.Replace(profileScheduleExample, "version: 3", "version: "+version, 1)
+		if _, err := Parse([]byte(data)); err != nil {
+			t.Fatalf("profile schedule rejected in v%s: %v", version, err)
+		}
+	}
+}
+
 func TestProfileScheduleValidationPreparesOnlyMatchingGeneration(t *testing.T) {
 	spec, err := Parse([]byte(profileScheduleExample))
 	if err != nil {

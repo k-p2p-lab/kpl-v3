@@ -121,7 +121,7 @@ func (s *Server) retireRunRuntimeWithCleanup(ctx context.Context, id string, rel
 			s.state.persistMu.Unlock()
 			return err
 		}
-		err = writeAnalysisJSON(root, workerSummaryFile, summary)
+		err = summary.persist(root)
 		root.Close()
 		if err != nil {
 			s.state.persistMu.Unlock()
@@ -186,7 +186,7 @@ func (s *Server) retireRunRuntimeWithCleanup(ctx context.Context, id string, rel
 		}
 	}
 	s.state.mu.Unlock()
-	s.state.releaseRetiredSummary(id)
+	s.state.metrics.releaseSealedCounters(id)
 	s.state.persistMu.Unlock()
 	s.attackTargets.mu.Lock()
 	if s.attackTargets.runID == id {
@@ -370,9 +370,6 @@ func (s *Server) loadRetiredRuntimeFences() error {
 	return nil
 }
 
-func (s *Server) resetRuntimeSnapshots(ctx context.Context) error {
-	return s.resetRuntimeSnapshotsAndCommit(ctx, nil)
-}
 func (s *Server) resetRuntimeSnapshotsAndCommit(ctx context.Context, commit func() error) error {
 	s.snapshotMu.Lock()
 	if s.snapshotResetDone != nil {

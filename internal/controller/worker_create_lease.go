@@ -263,6 +263,18 @@ func (b *runWorkerBroker) dispatchAgent(ctx context.Context, call workerAgentCal
 		input = call.Input
 	}
 	err = b.server.callAgent(ctx, call.BaseURL, call.Method, call.Path, input, target)
+	// The worker RPC preserves HTTP replies and context errors, but would
+	// otherwise reduce a lost topology acknowledgement to an opaque string.
+	if err != nil && call.Method == http.MethodPost && strings.HasSuffix(call.Path, "/topology") {
+		var response *topologyAgentError
+		if !errors.As(err, &response) && retryTopologyPrepare(err) && !errors.Is(err, context.DeadlineExceeded) {
+			if topologyCommandTimedOut(err) {
+				err = errors.Join(err, context.DeadlineExceeded)
+			} else {
+				err = &topologyAgentError{message: err.Error()}
+			}
+		}
+	}
 	if call.Method == http.MethodPost && call.Path == "/api/v1/nodes" {
 		err = b.finishCreateAgentCall(call, err)
 	}

@@ -1,11 +1,12 @@
 package controller
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"time"
+
+	"github.com/k-p2p-lab/kpl-v3/internal/model"
 )
 
 type batchSeriesPoint struct {
@@ -24,6 +25,9 @@ type researchOverview struct {
 // message payloads for every repetition in a potentially large batch.
 func compactBatchAnalysis(a *resultAnalysis) {
 	a.Result.Analysis, a.Result.BatchAnalysis = nil, nil
+	for i := range a.GroupSeries {
+		a.GroupSeries[i].Members, a.GroupSeries[i].MessageDuplicates = nil, nil
+	}
 	for i := range a.Observations {
 		a.Observations[i].Graphs = nil
 		for j := range a.Observations[i].Groups {
@@ -53,18 +57,20 @@ func compactBatchAnalysis(a *resultAnalysis) {
 			}
 		}
 	}
-	overview.ReceiversTime = cumulativePoints(times, float64(len(r.Messages)))
-	overview.ReceiversHop = cumulativePoints(hops, float64(len(r.Messages)))
+	remote := len(r.Messages) - r.LocalPublications
+	overview.ReceiversTime = cumulativePoints(times, float64(remote))
+	overview.ReceiversHop = cumulativePoints(hops, float64(remote))
 	// A published run with zero receipts contributes a measured zero count.
 	// Receipts lacking time/hop evidence instead retain an unavailable curve.
-	if len(r.Messages) > 0 && overview.OriginCounts["eager"]+overview.OriginCounts["lazy"]+overview.OriginCounts["unknown"] == 0 {
+	if remote > 0 && overview.OriginCounts["eager"]+overview.OriginCounts["lazy"]+overview.OriginCounts["unknown"] == 0 {
 		overview.ReceiversTime = []analysisPoint{{X: 0, Y: 0}}
 		overview.ReceiversHop = []analysisPoint{{X: 0, Y: 0}}
 		if r.EligiblePopulation > 0 {
 			r.PropagationCDF = []analysisPoint{{X: 0, Y: 0}}
 		}
 	}
-	if r.EligiblePopulation > 0 && a.Metrics.Duplicates == 0 && len(r.DuplicateCDF) == 0 {
+	// DRC excludes copies returned to the publisher. The raw counter keeps them.
+	if drc := r.Summary["drc"].Average; r.EligiblePopulation > 0 && drc != nil && *drc == 0 && len(r.DuplicateCDF) == 0 {
 		r.DuplicateCDF = []analysisPoint{{X: 0, Y: 0}}
 	}
 	overview.MessageSeries = researchMessageSeries(r.Messages, a.Result.StartedAt)
@@ -116,69 +122,133 @@ func batchStats(values []float64) analysisStatistic {
 	}
 	return stat
 }
-func batchSummary(runs []resultAnalysis) map[string]analysisStatistic {
-	values := map[string][]float64{}
-	add := func(key string, value *float64) {
-		if _, ok := values[key]; !ok {
-			values[key] = nil
-		}
-		if value != nil {
-			values[key] = append(values[key], *value)
-		}
+
+type batchGroupSummary struct {
+	Group   string                       `json:"group"`
+	Summary map[string]analysisStatistic `json:"summary"`
+}
+
+type batchSamples map[string][]float64
+
+func (values batchSamples) add(key string, value *float64) {
+	if _, ok := values[key]; !ok {
+		values[key] = nil
 	}
-	for _, run := range runs {
-		data, _ := json.Marshal(run.Metrics)
-		metrics := map[string]any{}
-		_ = json.Unmarshal(data, &metrics)
-		for key, raw := range metrics {
-			value, ok := raw.(float64)
-			if !ok {
-				continue
-			}
-			available := true
-			switch key {
-			case "averageLatencyMs", "p95LatencyMs":
-				available = run.Metrics.LatencySamples > 0
-			case "averageDuplicates":
-				available = run.Metrics.DuplicateSamples > 0
-			case "reachability", "deliveryRatioUpperBound":
-				available = run.Metrics.DeliveryRatioAvailable
-			case "initialDeliveryRatio", "initialDeliveryRatioUpperBound":
-				available = run.Metrics.InitialDeliveryRatioAvailable
-			case "stableCoverage", "stableCoverageUpperBound":
-				available = run.Metrics.StableCoverageAvailable
-			}
-			if key == "deliveryRatioUpperBound" && run.Metrics.Definition != "session-window-v1" {
-				available = false
-			}
-			if available {
-				add("metrics."+key, numberPointer(value))
-			} else {
-				add("metrics."+key, nil)
-			}
-		}
-		if run.Research != nil {
-			for key, stat := range run.Research.Summary {
-				add("research."+key, stat.Average)
-			}
-		}
-		for _, key := range []string{"sentBytes", "receivedBytes"} {
-			var value *float64
-			if bw := run.Metrics.Bandwidth; bw != nil && bw.Samples > 0 {
-				if key == "sentBytes" {
-					value = numberPointer(float64(bw.SentBytes))
-				} else {
-					value = numberPointer(float64(bw.ReceivedBytes))
-				}
-			}
-			add("bandwidth."+key, value)
-		}
+	if value != nil {
+		values[key] = append(values[key], *value)
 	}
-	out := map[string]analysisStatistic{}
+}
+
+func (values batchSamples) summary() map[string]analysisStatistic {
+	out := make(map[string]analysisStatistic, len(values))
 	for key, vs := range values {
 		out[key] = batchStats(vs)
 	}
 	return out
+}
+
+func batchSummary(runs []resultAnalysis) map[string]analysisStatistic {
+	values := batchSamples{}
+	for _, run := range runs {
+		values.metrics(run.Metrics)
+		if run.Research != nil {
+			for key, stat := range run.Research.Summary {
+				values.add("research."+key, stat.Average)
+			}
+		}
+	}
+	return values.summary()
+}
+
+func (batch *batchAnalysisResult) summarize() {
+	batch.Summary = batchSummary(batch.Runs)
+	byGroup := map[string]batchSamples{}
+	values := func(name string) batchSamples {
+		if byGroup[name] == nil {
+			byGroup[name] = batchSamples{}
+		}
+		return byGroup[name]
+	}
+	for _, run := range batch.Runs {
+		for _, scope := range run.Metrics.PeerGroups {
+			values(scope.Group).metrics(scope.Metrics)
+		}
+		for _, group := range run.GroupSeries {
+			samples := values(group.Group)
+			for key, stat := range group.Summary {
+				samples.add("research."+key, stat.Average)
+			}
+		}
+		if run.Research != nil && len(run.GroupSeries) > 0 {
+			for _, group := range run.Research.ReceiverGroups {
+				for key, stat := range group.Summary {
+					// node_count is already contributed by the graph series.
+					if key != "node_count" {
+						values(group.Group).add("research."+key, stat.Average)
+					}
+				}
+			}
+		}
+	}
+	batch.GroupSummaries = nil
+	for name, samples := range byGroup {
+		batch.GroupSummaries = append(batch.GroupSummaries, batchGroupSummary{Group: name, Summary: samples.summary()})
+	}
+	sort.Slice(batch.GroupSummaries, func(i, j int) bool { return batch.GroupSummaries[i].Group < batch.GroupSummaries[j].Group })
+}
+
+func (values batchSamples) metrics(m model.Metrics) {
+	count := func(name string, n int) { values.add("metrics."+name, numberPointer(float64(n))) }
+	count("published", m.Published)
+	count("delivered", m.Delivered)
+	count("duplicates", m.Duplicates)
+	count("eligibleDeliveries", m.EligibleDeliveries)
+	count("expectedDeliveries", m.ExpectedDeliveries)
+	count("latencySamples", m.LatencySamples)
+	count("invalidLatencySamples", m.InvalidLatencySamples)
+	count("eligibleDuplicates", m.EligibleDuplicates)
+	count("duplicateSamples", m.DuplicateSamples)
+	count("unscopedPublications", m.UnscopedPublications)
+	count("unknownDeliveries", m.UnknownDeliveries)
+	count("missedDeliveries", m.MissedDeliveries)
+	count("lateDeliveries", m.LateDeliveries)
+	count("pendingPublications", m.PendingPublications)
+	count("finalizedPublications", m.FinalizedPublications)
+	count("initialExpectedDeliveries", m.InitialExpectedDeliveries)
+	count("initialEligibleDeliveries", m.InitialEligibleDeliveries)
+	count("initialUnknownDeliveries", m.InitialUnknownDeliveries)
+	count("departedPairs", m.DepartedPairs)
+	count("publicationAvailabilityUnknownPairs", m.PublicationAvailabilityUnknownPairs)
+	count("continuityUnknownPairs", m.ContinuityUnknownPairs)
+	count("availabilityUnknownPairs", m.AvailabilityUnknownPairs)
+	count("legacyPublications", m.LegacyPublications)
+
+	// Keep unavailable measurements in the summary with zero contributing
+	// runs, without treating their zero-value fields as observations.
+	measurement := func(name string, value float64, available bool) {
+		var sample *float64
+		if available {
+			sample = numberPointer(value)
+		}
+		values.add("metrics."+name, sample)
+	}
+	measurement("averageLatencyMs", m.AverageLatencyMS, m.LatencySamples > 0)
+	measurement("p95LatencyMs", m.P95LatencyMS, m.LatencySamples > 0)
+	measurement("averageDuplicates", m.AverageDuplicates, m.DuplicateSamples > 0)
+	measurement("reachability", m.Reachability, m.DeliveryRatioAvailable)
+	measurement("deliveryRatioUpperBound", m.DeliveryRatioUpperBound, m.DeliveryRatioAvailable && m.Definition == sessionWindowDefinition)
+	measurement("initialDeliveryRatio", m.InitialDeliveryRatio, m.InitialDeliveryRatioAvailable)
+	measurement("initialDeliveryRatioUpperBound", m.InitialDeliveryRatioUpperBound, m.InitialDeliveryRatioAvailable)
+	measurement("stableCoverage", m.StableCoverage, m.StableCoverageAvailable)
+	measurement("stableCoverageUpperBound", m.StableCoverageUpperBound, m.StableCoverageAvailable)
+
+	var sent, received *float64
+	if bw := m.Bandwidth; bw != nil && bw.Samples > 0 {
+		sent = numberPointer(float64(bw.SentBytes))
+		received = numberPointer(float64(bw.ReceivedBytes))
+	}
+	values.add("bandwidth.sentBytes", sent)
+	values.add("bandwidth.receivedBytes", received)
 }
 
 func validateBatchDefinitions(runs []resultAnalysis) error {

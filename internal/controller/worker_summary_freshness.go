@@ -115,7 +115,7 @@ func (s *state) rebaseRetiredWorkerSummaryLocked(id string, now time.Time) (bool
 	if summary.SourceRevision != current || summary.EventRevision != events {
 		summary.SourceRevision = current
 		summary.EventRevision = events
-		if err := writeAnalysisJSON(root, workerSummaryFile, summary); err != nil {
+		if err := summary.persist(root); err != nil {
 			return false, err
 		}
 	}

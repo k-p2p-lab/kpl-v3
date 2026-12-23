@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -24,7 +26,12 @@ func TestScoreComponentsPersistAndWeightPairsAcrossObservers(t *testing.T) {
 		id, group string
 		sample    *model.PeerScoreSample
 	}{{"a", "workers", scoreComponentFixture(now, 1, 10)}, {"b", "workers", scoreComponentFixture(now, 3, -2)}, {"stale", "workers", scoreComponentFixture(now.Add(-time.Minute), 10, 100)}} {
-		server.state.nodes[entry.id] = model.Node{ID: entry.id, PeerID: entry.id, RunID: run.ID, AgentID: "agent", Group: entry.group, State: model.NodeReady, LastSeen: now, ScoreSample: entry.sample}
+		total := entry.sample.Components["total"]
+		scores := make(map[string]float64, total.Count)
+		for i := range total.Count {
+			scores[strconv.Itoa(i)] = total.Mean
+		}
+		server.state.nodes[entry.id] = model.Node{ID: entry.id, PeerID: entry.id, RunID: run.ID, AgentID: "agent", Group: entry.group, State: model.NodeReady, LastSeen: now, ScoreSample: entry.sample, PeerScores: scores}
 		server.state.nodeReportTimes[entry.id] = now
 	}
 	if err := server.state.recordAnalysisObservation(run.ID, now); err != nil {
@@ -42,6 +49,11 @@ func TestScoreComponentsPersistAndWeightPairsAcrossObservers(t *testing.T) {
 		t.Fatal("missing observation")
 	}
 	for _, group := range analysis.Observations[0].Groups {
+		if group.Reporting != 3 || group.ScoreObservers != 2 || group.ScoreCount != 4 ||
+			group.ScoreMean == nil || math.Abs(*group.ScoreMean-1) > 1e-14 || group.ScoreMin == nil || *group.ScoreMin != -2 ||
+			group.ScoreMax == nil || *group.ScoreMax != 10 || group.NegativeScoreRatio == nil || *group.NegativeScoreRatio != 0.75 {
+			t.Fatalf("wrong observer totals for group %q: reporting=%d observers=%d pairs=%d", group.Group, group.Reporting, group.ScoreObservers, group.ScoreCount)
+		}
 		got := group.ScoreComponents["p1"]
 		if got.Count != 4 || got.Mean != 1 || got.Min != -2 || got.Max != 10 {
 			t.Fatalf("wrong pair weighting or stale inclusion: %+v", got)

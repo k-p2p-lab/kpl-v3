@@ -15,56 +15,69 @@ import (
 // history. Worker-mode closed Runs have durable projections across restarts;
 // inline-mode active counters belong to this Controller process.
 type controllerMetrics struct {
-	registry            *prometheus.Registry
-	state               *state
-	counterRunIDs       map[string]bool
-	events              *prometheus.CounterVec
-	messageBytes        *prometheus.CounterVec
-	controlRPCs         *prometheus.CounterVec
-	controlEntries      *prometheus.CounterVec
-	controlMessageIDs   *prometheus.CounterVec
-	controlPXRecords    *prometheus.CounterVec
-	operationFailures   *prometheus.CounterVec
-	droppedEvents       *prometheus.CounterVec
-	lifecycleMu         sync.Mutex
-	resultDeleted       func(string) (bool, error)
-	initializedAgents   sync.Map
-	initializedTopics   sync.Map
-	sealed              map[string][]workerCounterSeries
-	counterDescriptions map[string]*prometheus.Desc
-	counterVectors      map[string]*prometheus.CounterVec
+	registry      *prometheus.Registry
+	state         *state
+	resultDeleted func(string) (bool, error)
+	*eventCounters
+}
+
+// The summary worker only replays events. It needs neither a scrape registry
+// nor process, resource and network collectors.
+type eventCounters struct {
+	counters    map[string]*prometheus.CounterVec
+	lifecycleMu sync.Mutex
+	// An entry owns the live counters for a Run, even before its first heartbeat.
+	counterRuns map[string]initializedAgentTopics
+	sealed      map[string][]workerCounterSeries
+}
+
+type initializedAgentTopics map[string]map[string]bool
+
+// The live exporter and persisted worker summaries share the same label order.
+var eventCounterFamilies = map[string]eventCounterFamily{
+	"events": newEventCounterFamily("kpl_events_total",
+		"Telemetry and Controller events recorded for each Run.",
+		"run_id", "agent_id", "event_type", "topic"),
+	"messageBytes": newEventCounterFamily("kpl_message_bytes_total",
+		"PubSub data bytes reported by publish and deliver events; excludes libp2p transport framing.",
+		"run_id", "agent_id", "topic", "direction", "encoding"),
+	"controlRPCs": newEventCounterFamily("kpl_gossipsub_control_rpcs_total",
+		"GossipSub RPCs containing each control type observed by direction.",
+		"run_id", "agent_id", "direction", "control_type"),
+	"controlEntries": newEventCounterFamily("kpl_gossipsub_control_entries_total",
+		"GossipSub protobuf control entries carried by observed RPCs.",
+		"run_id", "agent_id", "direction", "control_type"),
+	"controlMessageIDs": newEventCounterFamily("kpl_gossipsub_control_message_ids_total",
+		"Message-ID references carried by observed GossipSub IHAVE, IWANT, and IDONTWANT entries; references are not deduplicated.",
+		"run_id", "agent_id", "direction", "control_type"),
+	"controlPXRecords": newEventCounterFamily("kpl_gossipsub_control_peer_exchange_records_total",
+		"Peer exchange records carried by observed GossipSub PRUNE entries.",
+		"run_id", "agent_id", "direction", "control_type"),
+	"operationFailures": newEventCounterFamily("kpl_operation_failures_total",
+		"Phase operation failures recorded by the continue policy.",
+		"run_id", "agent_id", "action"),
+	"droppedEvents": newEventCounterFamily("kpl_telemetry_dropped_events_total",
+		"Peer telemetry queue drops reported to the Controller.",
+		"run_id", "agent_id"),
+}
+
+func newEventCounters() *eventCounters {
+	m := &eventCounters{
+		counterRuns: make(map[string]initializedAgentTopics),
+		counters:    make(map[string]*prometheus.CounterVec, len(eventCounterFamilies)),
+	}
+	for name, family := range eventCounterFamilies {
+		m.counters[name] = prometheus.NewCounterVec(family.opts, family.labels)
+	}
+	return m
 }
 
 func newControllerMetrics(s *state) *controllerMetrics {
 	m := &controllerMetrics{
 		registry:      prometheus.NewRegistry(),
 		state:         s,
-		counterRunIDs: make(map[string]bool),
 		resultDeleted: s.resultWriteFencedLocked,
-		events: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_events_total", Help: "Telemetry and Controller events recorded for each Run.",
-		}, []string{"run_id", "agent_id", "event_type", "topic"}),
-		messageBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_message_bytes_total", Help: "PubSub data bytes reported by publish and deliver events; excludes libp2p transport framing.",
-		}, []string{"run_id", "agent_id", "topic", "direction", "encoding"}),
-		controlRPCs: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_gossipsub_control_rpcs_total", Help: "GossipSub RPCs containing each control type observed by direction.",
-		}, []string{"run_id", "agent_id", "direction", "control_type"}),
-		controlEntries: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_gossipsub_control_entries_total", Help: "GossipSub protobuf control entries carried by observed RPCs.",
-		}, []string{"run_id", "agent_id", "direction", "control_type"}),
-		controlMessageIDs: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_gossipsub_control_message_ids_total", Help: "Message-ID references carried by observed GossipSub IHAVE, IWANT, and IDONTWANT entries; references are not deduplicated.",
-		}, []string{"run_id", "agent_id", "direction", "control_type"}),
-		controlPXRecords: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_gossipsub_control_peer_exchange_records_total", Help: "Peer exchange records carried by observed GossipSub PRUNE entries.",
-		}, []string{"run_id", "agent_id", "direction", "control_type"}),
-		operationFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_operation_failures_total", Help: "Phase operation failures recorded by the continue policy.",
-		}, []string{"run_id", "agent_id", "action"}),
-		droppedEvents: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "kpl_telemetry_dropped_events_total", Help: "Peer telemetry queue drops reported to the Controller.",
-		}, []string{"run_id", "agent_id"}),
+		eventCounters: newEventCounters(),
 	}
 	m.registry.MustRegister(newControllerProjectionCollector(m),
 		newAgentResourceCollector(s), newNetworkCollector(s), newBandwidthCollector(s), collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
@@ -83,28 +96,31 @@ func (m *controllerMetrics) initNode(node model.Node) {
 	if _, closed := m.sealed[node.RunID]; closed {
 		return
 	}
-	agentKey := [2]string{node.RunID, node.AgentID}
-	if _, initialized := m.initializedAgents.Load(agentKey); !initialized {
-		// First initialization only; no disk reads on ordinary heartbeats. The
-		// durable marker also rejects late, previously unseen nodes after restart.
+	agents := m.counterRuns[node.RunID]
+	initialized := agents[node.AgentID]
+	if initialized == nil {
+		// Only the first heartbeat for each Agent needs the durable deletion marker.
 		if deleted, err := m.resultDeleted(node.RunID); err != nil || deleted {
 			return
 		}
-	}
-	m.counterRunIDs[node.RunID] = true
-	if _, initialized := m.initializedAgents.LoadOrStore(agentKey, struct{}{}); !initialized {
+		if agents == nil {
+			agents = make(initializedAgentTopics)
+			m.counterRuns[node.RunID] = agents
+		}
+		initialized = make(map[string]bool)
+		agents[node.AgentID] = initialized
 		// Connection lifecycle events have no topic. These series must exist
 		// before disconnects to expose their first increase to Prometheus.
 		for _, eventType := range []string{"add_peer", "remove_peer"} {
-			m.events.WithLabelValues(node.RunID, node.AgentID, eventType, "")
+			m.counters["events"].WithLabelValues(node.RunID, node.AgentID, eventType, "")
 		}
-		for _, direction := range []string{"send", "recv", "drop"} {
-			for _, controlType := range []string{"ihave", "iwant", "idontwant", "graft", "prune"} {
+		for direction := range controlDirections {
+			for controlType := range controlTypes {
 				labels := []string{node.RunID, node.AgentID, direction, controlType}
-				m.controlRPCs.WithLabelValues(labels...)
-				m.controlEntries.WithLabelValues(labels...)
-				m.controlMessageIDs.WithLabelValues(labels...)
-				m.controlPXRecords.WithLabelValues(labels...)
+				m.counters["controlRPCs"].WithLabelValues(labels...)
+				m.counters["controlEntries"].WithLabelValues(labels...)
+				m.counters["controlMessageIDs"].WithLabelValues(labels...)
+				m.counters["controlPXRecords"].WithLabelValues(labels...)
 			}
 		}
 	}
@@ -113,25 +129,24 @@ func (m *controllerMetrics) initNode(node model.Node) {
 		topics = []string{"kpl/default"}
 	}
 	for _, topic := range topics {
-		if topic == "" {
+		if topic == "" || initialized[topic] {
 			continue
 		}
-		key := [3]string{node.RunID, node.AgentID, topic}
-		if _, initialized := m.initializedTopics.LoadOrStore(key, struct{}{}); initialized {
-			continue
+		if len(initialized) == 0 {
+			for _, action := range []string{"publish", "leave"} {
+				m.counters["operationFailures"].WithLabelValues(node.RunID, node.AgentID, action)
+			}
+			m.counters["droppedEvents"].WithLabelValues(node.RunID, node.AgentID)
 		}
+		initialized[topic] = true
 		for _, eventType := range []string{"publish", "deliver", "duplicate", "graft", "prune", "join", "leave"} {
-			m.events.WithLabelValues(node.RunID, node.AgentID, eventType, topic)
+			m.counters["events"].WithLabelValues(node.RunID, node.AgentID, eventType, topic)
 		}
 		for _, direction := range []string{"publish", "deliver"} {
 			for _, encoding := range []string{"envelope", "raw"} {
-				m.messageBytes.WithLabelValues(node.RunID, node.AgentID, topic, direction, encoding)
+				m.counters["messageBytes"].WithLabelValues(node.RunID, node.AgentID, topic, direction, encoding)
 			}
 		}
-		for _, action := range []string{"publish", "leave"} {
-			m.operationFailures.WithLabelValues(node.RunID, node.AgentID, action)
-		}
-		m.droppedEvents.WithLabelValues(node.RunID, node.AgentID)
 	}
 }
 
@@ -142,26 +157,18 @@ func (m *controllerMetrics) deleteRun(runID string) {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	delete(m.sealed, runID)
-	delete(m.counterRunIDs, runID)
-	labels := prometheus.Labels{"run_id": runID}
-	for _, counter := range []*prometheus.CounterVec{m.events, m.messageBytes, m.controlRPCs, m.controlEntries, m.controlMessageIDs, m.controlPXRecords, m.operationFailures, m.droppedEvents} {
-		counter.DeletePartialMatch(labels)
-	}
-	m.initializedAgents.Range(func(key, _ any) bool {
-		if key.([2]string)[0] == runID {
-			m.initializedAgents.Delete(key)
-		}
-		return true
-	})
-	m.initializedTopics.Range(func(key, _ any) bool {
-		if key.([3]string)[0] == runID {
-			m.initializedTopics.Delete(key)
-		}
-		return true
-	})
+	m.dropLiveCountersLocked(runID)
 }
 
-func (m *controllerMetrics) observeEvent(event model.TraceEvent) {
+func (m *eventCounters) dropLiveCountersLocked(runID string) {
+	delete(m.counterRuns, runID)
+	labels := prometheus.Labels{"run_id": runID}
+	for _, counter := range m.counters {
+		counter.DeletePartialMatch(labels)
+	}
+}
+
+func (m *eventCounters) observeEvent(event model.TraceEvent) {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	m.addEventCounter("events", []string{event.RunID, event.AgentID, event.Type, event.Topic}, 1)

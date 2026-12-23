@@ -51,17 +51,8 @@ func (s *Server) connectTopologyPeer(ctx context.Context, info peer.AddrInfo) er
 			return fmt.Errorf("connect topology neighbor %s: %w", info.ID, errors.Join(ctx.Err(), lastErr))
 		case <-timer.C:
 		}
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("connect topology neighbor %s: %w", info.ID, errors.Join(err, lastErr))
-		}
-		// Only an initial backoff can predate this explicit preparation.
-		// Give that selected neighbor one fresh chance; failures from our own
-		// later attempts retain libp2p's backoff. Other peers are untouched.
-		if attempt == 0 && errors.Is(err, swarm.ErrDialBackoff) {
-			if network, ok := s.host.Network().(*swarm.Swarm); ok {
-				network.Backoff().Clear(info.ID)
-			}
-		}
+		// Respect the transport's own backoff, including when it was already
+		// in effect before the explicit topology command arrived.
 		delay = min(2*delay, 2*time.Second)
 	}
 }

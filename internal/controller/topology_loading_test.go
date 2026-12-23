@@ -52,6 +52,38 @@ func benchmarkTopologyDashboardLoad(b *testing.B, includeTopology bool) {
 	}
 }
 
+func TestPeerGroupPopulationReliesOnlyOnVisibleRunMembers(t *testing.T) {
+	s := newState(t.TempDir())
+	s.agents["off"] = model.Agent{ID: "off", Disabled: true}
+	for _, node := range []model.Node{
+		{ID: "one", RunID: "a", Group: "worker", State: model.NodeReady},
+		{ID: "two", RunID: "a", Group: "worker", State: model.NodeStarting},
+		{ID: "three", RunID: "a", Group: "other", State: "unknown"},
+		{ID: "four", RunID: "b", Group: "worker", State: model.NodeReady},
+		{ID: "five", State: model.NodeReady},
+		{ID: "hidden", RunID: "a", Group: "worker", State: model.NodeReady, AgentID: "off"},
+		{ID: "leaving", RunID: "a", Group: "worker", State: model.NodeStopping},
+		{ID: "failed", RunID: "a", Group: "retired", State: model.NodeFailed},
+	} {
+		s.setNodeLocked(node)
+	}
+	want := []model.PeerGroupPopulation{
+		{RunID: "a", Group: "other", Total: 1, Other: 1},
+		{RunID: "a", Group: "worker", Total: 2, Ready: 1, Starting: 1},
+		{RunID: "b", Group: "worker", Total: 1, Ready: 1},
+	}
+	for _, included := range []bool{false, true} {
+		view := dashboardSnapshot(s.snapshotForTopologyView(true, included))
+		got := view.Topology
+		if got.Included != included || got.Total != 5 || got.Ready != 3 || got.Starting != 1 || got.Other != 1 || !reflect.DeepEqual(got.PeerGroups, want) {
+			t.Fatalf("included=%t unexpected dashboard population %+v", included, got)
+		}
+		if !included && (len(view.Nodes) != 0 || len(view.Edges) != 0) {
+			t.Fatal("group totals forced a graph download")
+		}
+	}
+}
+
 func TestDashboardOverviewOffKeepsPopulationAndMetrics(t *testing.T) {
 	s := New(ServerConfig{DataDir: t.TempDir()}, nil).state
 	s.agents["disabled"] = model.Agent{ID: "disabled", Disabled: true}

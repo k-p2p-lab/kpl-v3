@@ -394,7 +394,7 @@ phases:
 	s.state.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if err := s.waitRunStorage(ctx, experiment.ID); !errors.Is(err, context.DeadlineExceeded) {
+	if err := s.waitRunStorage(ctx, experiment.ID, &repetitionStorage{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 	s.state.mu.RLock()
@@ -403,6 +403,88 @@ phases:
 	if waiting.State != "queued" || waiting.PhaseName != "Waiting for local result storage" {
 		t.Fatalf("misleading wait state: %+v", waiting)
 	}
+}
+
+func TestRepetitionStorageWaitsOnlyForLocalLogs(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir(), RunMinFreeBytes: 1}, nil)
+	const id = "previous"
+	resultFixture(t, s, id, "completed", time.Now())
+	dir := filepath.Join(s.config.DataDir, currentRunsDirectory, id)
+	// An interrupted rotation leaves a sealed segment alongside the live tail.
+	for _, name := range []string{"events-segment-prior.jsonl", "observations.jsonl", journalIndexFile} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if size, pending := s.localRunBytes(id); size != 9 || !pending {
+		t.Fatalf("local footprint = %d, pending = %v", size, pending)
+	}
+	waiting, original := resultFixture(t, s, "next", "queued", time.Time{})
+	s.state.experiments[waiting.ID] = waiting
+	storage := repetitionStorage{peakBytes: math.MaxUint64, localLogs: []string{id}}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.waitRunStorage(ctx, waiting.ID, &storage); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a cancelable wait for archive space: %v", err)
+	}
+	if run := s.state.experiments[waiting.ID]; run.State != "queued" || !run.StartedAt.IsZero() || !strings.Contains(run.PhaseName, "archive") {
+		t.Fatalf("unexpected start during archive wait: %+v", run)
+	}
+	data, err := os.ReadFile(filepath.Join(s.config.DataDir, currentRunsDirectory, waiting.ID, "experiment.json"))
+	if err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("transient storage wait changed the saved Run: %v", err)
+	}
+	s.config.RunMinFreeBytes = 0
+	if err := s.waitRunStorage(t.Context(), waiting.ID, &storage); err != nil {
+		t.Fatalf("disabled storage guard blocked admission: %v", err)
+	}
+	s.config.RunMinFreeBytes = 1
+	archiveTestRun(t, s, id)
+	if size, pending := s.localRunBytes(id); size != 3 || pending {
+		t.Fatalf("local index cannot release archive space: size = %d, pending = %v", size, pending)
+	}
+	after, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	if err := s.waitRunStorage(after, waiting.ID, &storage); err != nil {
+		t.Fatalf("stale storage estimate blocked the next Run: %v", err)
+	}
+}
+
+func TestRepetitionStorageEstimateCannotRequireArchiveRecovery(t *testing.T) {
+	s := New(ServerConfig{DataDir: t.TempDir(), RunMinFreeBytes: 1}, nil)
+	resultFixture(t, s, "previous", "completed", time.Now())
+	dir := filepath.Join(s.config.DataDir, currentRunsDirectory, "previous")
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(want error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		defer cancel()
+		storage := repetitionStorage{peakBytes: math.MaxUint64, localLogs: []string{"previous"}}
+		if err := s.waitRunStorage(ctx, "next", &storage); !errors.Is(err, want) {
+			t.Fatalf("archive %q, phase %q, minimum %d: %v, want %v", s.archiveErrorKind, s.archivePhase, s.config.RunMinFreeBytes, err, want)
+		}
+	}
+
+	s.archiveErrorKind = "unavailable"
+	wait(nil)
+	s.config.RunMinFreeBytes = math.MaxUint64
+	wait(context.DeadlineExceeded)
+	s.config.RunMinFreeBytes = 1
+	s.archiveErrorKind = "local"
+	wait(nil)
+	s.archiveErrorKind = ""
+	s.archiveChecking, s.archivePhase = true, "copying"
+	s.archiveLastProgressAt = time.Now().Add(-time.Minute)
+	wait(nil)
+	s.archivePhase = "paused"
+	wait(context.DeadlineExceeded)
+
+	s.archiveChecking, s.archivePhase, s.archiveErrorKind = false, "idle", "maintenance"
+	wait(context.DeadlineExceeded) // An unrelated result failed.
+	s.setRunArchiveStatus("previous", "pending", errors.New("transfer failed"))
+	wait(nil)
 }
 
 func TestArchivedAnalysisArtifactRemainsDownloadable(t *testing.T) {

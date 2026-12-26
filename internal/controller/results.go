@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,6 +123,7 @@ type resultSnapshot struct {
 	metricsCache       *snapshotMetricsCache
 	files              []resultFile
 	journalNeedsLF     bool
+	journalProgress    func(int64)
 	exportedAt         time.Time
 	active             bool
 	result             savedResult
@@ -900,6 +902,7 @@ const (
 	captureAllResultFiles resultCaptureMode = iota
 	captureAnalysisFiles
 	captureJournalFiles
+	captureSummaryFiles
 )
 
 func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, download bool, mode resultCaptureMode) (*resultSnapshot, error) {
@@ -966,7 +969,7 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 			if journalOnly && name != "events.jsonl" {
 				continue
 			}
-			if remoteAnalysis && name == resultNoteFile {
+			if (remoteAnalysis || mode == captureSummaryFiles) && name == resultNoteFile {
 				continue
 			}
 			file, err := captureRunSource(root, manifest, name)
@@ -1008,6 +1011,18 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 	if err != nil {
 		snapshot.close()
 		return nil, err
+	}
+	if mode == captureSummaryFiles {
+		// The full source revision above includes the observation layout.
+		// A summary consumes only events. Do not wait for an unrelated NAS
+		// object while holding the cleanup barrier for the next experiment.
+		snapshot.files = slices.DeleteFunc(snapshot.files, func(file resultFile) bool {
+			if file.name != "observations.jsonl" {
+				return false
+			}
+			file.close()
+			return true
+		})
 	}
 	releaseRemote, err := s.resolveArchivedFiles(ctx, id, snapshot.files)
 	if err != nil {
@@ -1074,7 +1089,7 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 	result.SourceRevision = revision
 	snapshot.result = result
 	snapshot.storedState = result.storedState
-	if s.config.RunWorkers && !journalOnly {
+	if s.config.RunWorkers && !journalOnly && mode != captureSummaryFiles {
 		snapshot.metricsCache = &snapshotMetricsCache{boundary: func() time.Time { return snapshot.exportedAt }, calculate: func(callCtx context.Context) (model.Metrics, error) {
 			return s.exportMetricsWithWorker(callCtx, snapshot)
 		}}

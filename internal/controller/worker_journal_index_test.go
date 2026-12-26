@@ -261,8 +261,18 @@ func TestJournalUpgradeChecksReceiptsBeyondFirstPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.verifyLegacyJournalKeys(t.Context(), dir, stage); err == nil || !strings.Contains(err.Error(), "missing an indexed event") {
+	var checked int64
+	ctx := context.WithValue(t.Context(), replayProgressKey{}, replayProgress(func(input replayInput, end int64) {
+		if input.id != filepath.Base(dir) || input.stage != replayLegacyReceipts {
+			t.Fatalf("unexpected verification input: %+v", input)
+		}
+		checked = end
+	}))
+	if err := s.verifyLegacyJournalKeys(ctx, dir, stage); err == nil || !strings.Contains(err.Error(), "missing an indexed event") {
 		t.Fatalf("missing last key went undetected: %v", err)
+	}
+	if checked != journalKeyPageSize {
+		t.Fatalf("progress includes unverified receipts: %d", checked)
 	}
 }
 

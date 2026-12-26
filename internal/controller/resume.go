@@ -468,11 +468,30 @@ func readResumeFile(root *os.Root, name string, limit int) ([]byte, error) {
 	return io.ReadAll(io.NewSectionReader(file.file, 0, file.size))
 }
 
-func (s *Server) cleanupBeforeResume(ctx context.Context, runIDs []string, spec scenario.Scenario) error {
-	return s.cleanupBeforeResumeWithCleanup(ctx, runIDs, spec, true)
+func previousRunTimeout(spec scenario.Scenario) time.Duration {
+	timeout, _ := time.ParseDuration(spec.JobShutdownTimeout)
+	if timeout <= 0 {
+		return 3 * time.Minute
+	}
+	return timeout
 }
 
-func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []string, spec scenario.Scenario, releaseCleanup bool) (cleanupErr error) {
+func (s *Server) cleanupBeforeResume(ctx context.Context, runIDs []string, spec scenario.Scenario) error {
+	verified, err := s.verifyPreviousRuns(ctx, runIDs, spec)
+	if err != nil {
+		return err
+	}
+	for _, id := range verified {
+		if err := s.retirePreviousRun(ctx, id, previousRunTimeout(spec), true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Fences, delivery ACKs and the final inventory form one barrier across all
+// owners. Only then may callers commit the verified Runs independently.
+func (s *Server) verifyPreviousRuns(ctx context.Context, runIDs []string, spec scenario.Scenario) (verified []string, cleanupErr error) {
 	started := time.Now()
 	stage, stageRun := "Controller worker exit", ""
 	defer func() {
@@ -481,26 +500,22 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 			return
 		}
 		outcome := "ready"
-		if cleanupErr != nil {
+		switch {
+		case errors.Is(cleanupErr, context.DeadlineExceeded):
+			outcome = "timeout"
+		case errors.Is(cleanupErr, context.Canceled):
+			outcome = "canceled"
+		case cleanupErr != nil:
 			outcome = "failed"
-			if errors.Is(cleanupErr, context.Canceled) || errors.Is(cleanupErr, context.DeadlineExceeded) {
-				outcome = "canceled"
-			}
 		}
 		s.logger.Info("previous Run cleanup finished", "run", stageRun, "runs", len(runIDs), "stage", stage, "elapsed", elapsed, "outcome", outcome, "error", cleanupErr)
 	}()
-	if err := s.waitControllerWorkers(ctx, runIDs); err != nil {
-		return err
-	}
-	timeout, _ := time.ParseDuration(spec.JobShutdownTimeout)
-	if timeout <= 0 {
-		timeout = 3 * time.Minute
-	}
+	timeout := previousRunTimeout(spec)
 	seen := make(map[string]bool, len(runIDs))
 	uniqueRuns := make([]string, 0, len(runIDs))
 	for _, runID := range runIDs {
 		if !validResultID(runID) {
-			return fmt.Errorf("invalid cleanup run ID %q", runID)
+			return nil, fmt.Errorf("invalid cleanup run ID %q", runID)
 		}
 		if seen[runID] {
 			continue
@@ -509,15 +524,24 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 		uniqueRuns = append(uniqueRuns, runID)
 	}
 	runIDs = uniqueRuns
+	if err := s.waitControllerWorkers(ctx, runIDs); err != nil {
+		return nil, fmt.Errorf("wait for previous Controller worker exit: %w", err)
+	}
 	var cleanupErrors []error
+	// Later owners must still drain. Record each failure with its own stage
+	// before advancing to the next Run, even for a bare deadline error.
+	recordFailure := func(err error) {
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup previous run %s: %s: %w", stageRun, stage, err))
+	}
 	fenced := make(map[string]bool, len(runIDs))
 	// An Agent reset proves its whole process is ready for the next Run. After
 	// recovery, another old Run can still own a Peer or network on that Agent.
 	// Fence every recovered Run before asking any one of them to reset.
 	for _, runID := range runIDs {
 		if err := ctx.Err(); err != nil {
-			return errors.Join(append(cleanupErrors, err)...)
+			return nil, errors.Join(append(cleanupErrors, err)...)
 		}
+		stage, stageRun = "Agent owner lookup", runID
 		participants, participantErr := s.cleanupParticipants(runID)
 		if participantErr == nil && len(participants) == 0 {
 			for _, phase := range spec.Phases {
@@ -528,17 +552,17 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 			}
 		}
 		if participantErr != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup previous run %s: %w", runID, participantErr))
+			recordFailure(participantErr)
 			continue
 		}
 		// Attempted run IDs will never run again. Fence every possible generation,
 		// including generations whose state was lost in a Controller restart.
-		stage, stageRun = "Agent generation fence", runID
+		stage = "Agent generation fence"
 		cleanupCtx, cancel := context.WithTimeout(ctx, timeout)
 		err := s.stopRunGeneration(cleanupCtx, runID, ^uint64(0))
 		cancel()
 		if err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup previous run %s: %w", runID, err))
+			recordFailure(err)
 			continue
 		}
 		fenced[runID] = true
@@ -548,15 +572,18 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return errors.Join(append(cleanupErrors, err)...)
+			return nil, errors.Join(append(cleanupErrors, err)...)
 		}
-		drainCtx, drainCancel := context.WithTimeout(ctx, timeout)
 		var err error
 		stageRun = runID
 		if s.config.RunWorkers {
 			stage = "telemetry identity index recovery"
-			err = s.rebuildJournalIndex(drainCtx, runID)
+			indexCtx, indexCancel := withReplayTimeout(ctx, timeout)
+			err = s.rebuildJournalIndex(indexCtx, runID)
+			indexCancel()
 		}
+		// Local replay never extends the Agent's final delivery deadline.
+		drainCtx, drainCancel := context.WithTimeout(ctx, timeout)
 		if err == nil {
 			stage = "final Agent telemetry and worker drain"
 			err = s.drainRunAgents(drainCtx, runID, true)
@@ -565,7 +592,7 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 			drainCancel()
 			// A later Run can own the Agent's remaining network binding. Its
 			// drain must run even when this earlier reset is still pending.
-			cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup previous run %s: %w", runID, err))
+			recordFailure(err)
 			continue
 		}
 		// A successful strict drain ACK resolves delivery debt. Preserve the
@@ -574,14 +601,14 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 			stage = "cleanup delivery ACK persistence"
 			if err := contextlock.Lock(drainCtx, &s.state.persistMu); err != nil {
 				drainCancel()
-				cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup previous run %s: %w", runID, err))
+				recordFailure(err)
 				continue
 			}
 			deleted, fenceErr := s.state.resultWriteFencedLocked(runID)
 			s.state.persistMu.Unlock()
 			if fenceErr != nil {
 				drainCancel()
-				cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup previous run %s: %w", runID, fenceErr))
+				recordFailure(fenceErr)
 				continue
 			}
 			// A completed Run can already have a newer batch size in memory.
@@ -597,50 +624,56 @@ func (s *Server) cleanupBeforeResumeWithCleanup(ctx context.Context, runIDs []st
 			s.state.mu.Unlock()
 			if persistAck {
 				if err := s.updateExperimentContext(drainCtx, runID, func(run *model.Experiment) { run.TelemetryPending = false }); err != nil {
-					cleanupErrors = append(cleanupErrors, fmt.Errorf("persist cleanup delivery ACK for %s: %w", runID, err))
+					recordFailure(err)
 				}
 			}
 		}
 		drainCancel()
 	}
 	if err := errors.Join(cleanupErrors...); err != nil {
-		return err
+		return nil, err
 	}
-	cleanupCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	// Worker cleanup refreshes each owner's terminal inventory immediately
-	// below. Fetching it here as well duplicates every retained Peer payload.
+	// A full inventory covers all Runs on that Agent. Fetch it once per owner
+	// after every generation fence and drain ACK, even across many attempts.
+	stage, stageRun = "Agent terminal inventory", ""
+	inventoryCtx, cancel := context.WithTimeout(ctx, timeout)
 	if !s.config.RunWorkers || len(runIDs) == 0 {
-		stage = "Agent terminal inventory"
-		if err := s.refreshAgentState(cleanupCtx, runIDs...); err != nil {
-			return err
+		defer cancel()
+		return runIDs, s.refreshAgentState(inventoryCtx, runIDs...)
+	}
+	err := s.waitRunTerminalEvidence(inventoryCtx, runIDs...)
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("refresh previous Agent terminal inventory: %w", err)
+	}
+	return runIDs, nil
+}
+
+func (s *Server) retirePreviousRun(ctx context.Context, id string, timeout time.Duration, releaseCleanup bool) error {
+	if !s.config.RunWorkers {
+		return ctx.Err()
+	}
+	// One Run's replay must not consume the budget of later Runs. The caller
+	// can still cancel the whole batch, including idle metric maintenance.
+	ctx, cancel := withReplayTimeout(ctx, timeout)
+	defer cancel()
+	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+		return fmt.Errorf("check previous run %s: %w", id, err)
+	}
+	deleted, err := s.state.resultWriteFencedLocked(id)
+	s.state.persistMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("check previous run %s: %w", id, err)
+	}
+	if !deleted {
+		if _, ok := s.state.workerMetricSummary(id); !ok {
+			if err := s.computeWorkerSummary(ctx, id); err != nil {
+				return fmt.Errorf("compute metric summary for previous run %s: %w", id, err)
+			}
 		}
 	}
-	if s.config.RunWorkers {
-		for _, id := range runIDs {
-			stage, stageRun = "Agent terminal inventory", id
-			if err := s.waitRunTerminalEvidence(cleanupCtx, id); err != nil {
-				return err
-			}
-			if err := contextlock.Lock(cleanupCtx, &s.state.persistMu); err != nil {
-				return err
-			}
-			deleted, err := s.state.resultWriteFencedLocked(id)
-			s.state.persistMu.Unlock()
-			if err != nil {
-				return err
-			}
-			if _, ok := s.state.workerMetricSummary(id); !deleted && !ok {
-				stage = "scientific metric summary"
-				if err := s.computeWorkerSummary(cleanupCtx, id); err != nil {
-					return err
-				}
-			}
-			stage = "runtime retirement"
-			if err := s.retireRunRuntimeWithCleanup(cleanupCtx, id, releaseCleanup); err != nil {
-				return err
-			}
-		}
+	if err := s.retireRunRuntimeWithCleanup(ctx, id, releaseCleanup); err != nil {
+		return fmt.Errorf("retire previous run %s: %w", id, err)
 	}
 	return nil
 }

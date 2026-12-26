@@ -69,8 +69,22 @@ func TestColdRestartRetirementPreservesDurableSummaryAndAPI(t *testing.T) {
 			if len(restarted.state.workerSummaries) != 0 || len(restarted.state.metrics.sealed) != 0 {
 				t.Fatal("cold startup unexpectedly retained historical projections in memory")
 			}
+			summaryPath := filepath.Join(original.config.DataDir, currentRunsDirectory, id, workerSummaryFile)
+			saved, err := os.Stat(summaryPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := retireColdRunForTest(t, restarted, id); err != nil {
 				t.Fatal(err)
+			}
+			if mode.retired {
+				current, err := os.Stat(summaryPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !os.SameFile(saved, current) || !saved.ModTime().Equal(current.ModTime()) {
+					t.Fatal("cleanup rewrote an already retired summary")
+				}
 			}
 			after, err := restarted.state.readWorkerSummary(id)
 			if err != nil {

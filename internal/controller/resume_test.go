@@ -275,6 +275,12 @@ func TestResumeAPIRejectsDuplicatesAndCanStopDuringCleanup(t *testing.T) {
 	if err := json.Unmarshal(first.Body.Bytes(), &accepted); err != nil {
 		t.Fatal(err)
 	}
+	f.server.state.mu.RLock()
+	waiting := f.server.state.experiments[accepted.ID]
+	f.server.state.mu.RUnlock()
+	if waiting.State != "queued" || !waiting.StartedAt.IsZero() || waiting.PhaseName != "Waiting for previous Peer cleanup" {
+		t.Fatalf("resume hid the cleanup wait or started the clock early: %+v", waiting)
+	}
 	if err := f.server.StopScenario(accepted.ID); err != nil {
 		t.Fatal(err)
 	}

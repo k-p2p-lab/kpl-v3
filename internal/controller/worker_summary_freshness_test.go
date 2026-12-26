@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
+	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 )
 
 func summaryFreshnessFixture(t *testing.T, deadline time.Time) (*Server, string, runWorkerSummary) {
@@ -402,6 +403,113 @@ func TestArchivedCompleteSummaryRetagsWithoutNASReadOrExtraWorkerAfterRestart(t 
 		t.Fatal("metadata-only update after archive retag required unavailable NAS data")
 	}
 	requireSummaryProjectionUnchanged(t, after, metadata)
+}
+
+func TestSummaryCleanupRequiresArchivedEventsButNotObservations(t *testing.T) {
+	for _, source := range []string{"no events", "local event", "archived event"} {
+		t.Run(source, func(t *testing.T) {
+			s := newControllerWorkerFixture(t).server
+			const id = "previous-run"
+			run, _ := resultFixture(t, s, id, "running", time.Now().Add(-time.Hour))
+			// An early failure can leave a periodic observation before the
+			// first Agent event or the first published worker summary.
+			s.state.experiments[id] = run
+			if err := s.state.recordAnalysisObservation(id, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			s.updateExperiment(id, func(current *model.Experiment) {
+				current.State = "failed"
+				current.FinishedAt = time.Now().UTC()
+			})
+			appendEvent := func() {
+				t.Helper()
+				event := summaryBoundaryEvent(id)
+				if err := s.state.appendEvents(model.EventBatch{AgentID: event.AgentID, Events: []model.TraceEvent{event}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if source == "archived event" {
+				appendEvent()
+			}
+			archiveTestRun(t, s, id)
+			archive := filepath.Join(s.config.DataDir, archivedRunsDirectory)
+			if err := os.Rename(archive, archive+"-offline"); err != nil {
+				t.Fatal(err)
+			}
+			if source == "local event" {
+				appendEvent()
+			}
+			if snapshot, err := s.captureResultFiles(id, false); err == nil {
+				snapshot.close()
+				t.Fatal("full result did not require the archived observations")
+			}
+			err := s.cleanupBeforeResume(t.Context(), []string{id}, scenario.Scenario{})
+			summary, ok := s.state.workerMetricSummary(id)
+			if source == "archived event" {
+				if err == nil || ok {
+					t.Fatal("unavailable event journal was treated as empty")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision, err := s.runSourceRevision(id)
+			if err != nil || !ok || !summary.Retired || !summary.EventsComplete || summary.SourceRevision != revision {
+				t.Fatalf("incomplete retirement or changed revision: present=%v retired=%v complete=%v err=%v", ok, summary.Retired, summary.EventsComplete, err)
+			}
+			var want float64
+			if source == "local event" {
+				want = 1
+			}
+			if count, err := summaryBoundaryLateCount(s, id); err != nil || count != want {
+				t.Fatalf("unexpected event count: %g, err=%v", count, err)
+			}
+		})
+	}
+}
+
+func TestLocalRecoveryDoesNotWaitForUnrelatedArchivedDownloads(t *testing.T) {
+	s := newControllerWorkerFixture(t).server
+	for _, id := range []string{"first-download", "second-download"} {
+		resultFixture(t, s, id, "completed", time.Now().Add(-time.Hour))
+		if err := s.state.appendEvents(model.EventBatch{Events: []model.TraceEvent{summaryBoundaryEvent(id)}}); err != nil {
+			t.Fatal(err)
+		}
+		archiveTestRun(t, s, id)
+		download, err := s.captureResultFilesContext(t.Context(), id, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer download.close()
+	}
+	if len(s.archiveReadSlots) != cap(s.archiveReadSlots) {
+		t.Fatal("expected both NAS readers to be in use")
+	}
+	for _, id := range []string{"local-summary", "local-index"} {
+		t.Run(id, func(t *testing.T) {
+			run, _ := resultFixture(t, s, id, "failed", time.Now().Add(-time.Minute))
+			s.state.experiments[id] = run
+			events := []model.TraceEvent{summaryBoundaryEvent(id)}
+			if id == "local-index" {
+				// A legacy local journal needs an index as well as its first summary.
+				if err := s.state.persistEvents(id, events); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := s.state.appendEvents(model.EventBatch{Events: events}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.cleanupBeforeResume(t.Context(), []string{id}, scenario.Scenario{JobShutdownTimeout: "3s"}); err != nil {
+				t.Fatal(err)
+			}
+			if count, err := summaryBoundaryLateCount(s, id); err != nil || count != 1 {
+				t.Fatalf("recovered local event count=%v, err=%v", count, err)
+			}
+			if len(s.archiveReadSlots) != cap(s.archiveReadSlots) {
+				t.Fatal("local recovery released another download's NAS reader")
+			}
+		})
+	}
 }
 
 func TestArchivedWorkerSummaryAcceptsReplayedJournalAndLocalTail(t *testing.T) {

@@ -327,7 +327,7 @@ func (s *Server) refreshRunMetricSummary(ctx context.Context, id string) error {
 }
 
 func (s *Server) tryRefreshIdleRunMetrics(ctx context.Context, id string) bool {
-	refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	refreshCtx, cancel := withReplayTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	if ctx.Err() != nil || !s.beginRunMetricMaintenanceWithCancel(nil, cancel) {
 		return false
@@ -374,7 +374,7 @@ func (s *Server) refreshRunMetricsBoundary(ctx context.Context, slot *workSlot) 
 		return
 	}
 	defer s.endRunMetricMaintenance(slot)
-	refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	refreshCtx, cancel := withReplayTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	s.cancelMu.Lock()
 	owned := make(map[string]bool)
@@ -424,7 +424,7 @@ func (s *Server) refreshRunMetricsBoundary(ctx context.Context, slot *workSlot) 
 
 // The caller already owns the shared work slot (including cleanup recovery).
 func (s *Server) computeWorkerSummary(ctx context.Context, id string) error {
-	snapshot, err := s.captureResultFilesContext(ctx, id, false)
+	snapshot, err := s.captureResultFilesWithOptions(ctx, id, false, captureSummaryFiles)
 	if err != nil {
 		return err
 	}
@@ -437,7 +437,18 @@ func (s *Server) computeWorkerSummary(ctx context.Context, id string) error {
 	if snapshot.active {
 		return errResultBusy
 	}
-	process, err := workerproc.Start(ctx, "controller-summary", workerSummaryStart{RunID: id, Snapshot: describeWorkerSnapshot(snapshot), EventRevision: eventRevisionOf(snapshot.files)}, workerBinarySourceHandler(s.workerSnapshotSource([]*resultSnapshot{snapshot})), workerproc.Options{RunID: id, Command: s.workerCommand})
+	eventRevision := eventRevisionOf(snapshot.files)
+	if snapshot.result.State == "canceled" && snapshot.result.StartedAt.IsZero() && eventRevision == eventRevisionOf(nil) {
+		// An unstarted retry still needs the normal durable retirement
+		// record. There is no journal to replay in a child process.
+		summary := makeRunWorkerSummary(newLiveRunMetricAccumulator(), id, time.Now().UTC(), 0)
+		summary.SourceRevision = snapshot.result.SourceRevision
+		summary.EventRevision = eventRevision
+		summary.CountersComplete = true
+		return s.publishWorkerSummaryContext(ctx, summary)
+	}
+	snapshot.journalProgress = replayProgressFor(ctx, id, replaySummaryEvents)
+	process, err := workerproc.Start(ctx, "controller-summary", workerSummaryStart{RunID: id, Snapshot: describeWorkerSnapshot(snapshot), EventRevision: eventRevision}, workerBinarySourceHandler(s.workerSnapshotSource([]*resultSnapshot{snapshot})), workerproc.Options{RunID: id, Command: s.workerCommand})
 	if err != nil {
 		if process != nil {
 			select {

@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/model"
+	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 )
 
 const summaryBoundaryScenario = "version: 4\nname: boundary-run\nseed: 42\nphases:\n  - {action: join, group: workers, type: full, count: 2}\n"
@@ -112,6 +114,53 @@ func summaryBoundaryReadCreate(request *http.Request) (model.CreateNodeRequest, 
 	request.Body = io.NopCloser(bytes.NewReader(raw))
 	err = json.Unmarshal(raw, &create)
 	return create, err
+}
+
+func TestCancelingQueuedBatchDoesNotScheduleEmptyMetricWorkers(t *testing.T) {
+	f := newControllerWorkerFixture(t)
+	s := f.server
+	analysis := queueTestEnqueue(t, s, "analysis")
+	queueTestAwait(t, analysis.entered, "analysis")
+	first, err := s.StartScenarioRepeated(t.Context(), []byte(queueLongScenario), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StopScenario(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitWorkerRuns(t, s)
+	analysis.once.Do(func() { close(analysis.release) })
+	queueTestAwait(t, analysis.finished, "analysis exit")
+	if due := s.state.workerSummaryDue(time.Now()); len(due) != 0 {
+		t.Fatalf("canceled before launch but scheduled metric work for %v", due)
+	}
+	// A later Retry confirms the old attempt before launching its replacement.
+	// Empty inputs still need a durable summary and the Agent's final ACK.
+	if err := s.cleanupBeforeResume(t.Context(), []string{first.ID}, scenario.Scenario{}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	started, drained := slices.Contains(f.starts, "controller-summary"), f.drained[first.ID]
+	f.mu.Unlock()
+	summary, err := s.state.readWorkerSummary(first.ID)
+	if err != nil || !drained || started || !summary.Retired || !summary.EventsComplete || !summary.CountersComplete || summary.Cursor != 0 {
+		t.Fatalf("empty retry summary: worker=%v drain=%v retired=%v cursor=%d err=%v", started, drained, summary.Retired, summary.Cursor, err)
+	}
+	// Metadata alone generates no evidence. Actual ingress must still trigger
+	// a correction even when the recorded start time is missing.
+	event := summaryBoundaryEvent(first.ID)
+	if err := s.state.appendEvents(model.EventBatch{AgentID: event.AgentID, Events: []model.TraceEvent{event}}); err != nil {
+		t.Fatal(err)
+	}
+	if due := s.state.workerSummaryDue(time.Now()); len(due) != 1 || due[0] != first.ID {
+		t.Fatalf("late event lost its correction: %v", due)
+	}
+	if !s.tryRefreshIdleRunMetrics(t.Context(), first.ID) {
+		t.Fatal("late event correction was not admitted")
+	}
+	if count, err := summaryBoundaryLateCount(s, first.ID); err != nil || count != 1 {
+		t.Fatalf("late event count = %v, err = %v", count, err)
+	}
 }
 
 func TestRunMetricCorrectionFinishesBetweenEveryRepetition(t *testing.T) {

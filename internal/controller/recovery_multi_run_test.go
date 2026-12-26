@@ -149,8 +149,10 @@ func TestRecoveredRunCleanupCollectsFenceAndDrainErrors(t *testing.T) {
 	f.fenceFailure = firstRecoveredRun
 	f.drainFailure = secondRecoveredRun
 	err := f.cleanup(t)
-	if err == nil || !strings.Contains(err.Error(), firstRecoveredRun) || !strings.Contains(err.Error(), secondRecoveredRun) || !hasPendingRunWorker(err) {
-		t.Fatalf("cleanup did not preserve errors from both recovered Runs: %v", err)
+	if err == nil || !hasPendingRunWorker(err) ||
+		!strings.Contains(err.Error(), firstRecoveredRun+": Agent generation fence:") ||
+		!strings.Contains(err.Error(), secondRecoveredRun+": final Agent telemetry and worker drain:") {
+		t.Fatalf("cleanup did not preserve each failed Run and its stage: %v", err)
 	}
 	f.requireCommands(t, []string{"fence " + firstRecoveredRun, "fence " + secondRecoveredRun, "drain " + secondRecoveredRun})
 	f.requireRetired(t, false)

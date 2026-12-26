@@ -508,6 +508,9 @@ func (s *Server) runScenario(parentCtx context.Context, experiment model.Experim
 	}
 	finished := time.Now().UTC()
 	telemetryPending := hasPendingRunTelemetry(dataErr)
+	// A recording failure cancels the scenario too. Use the same outcome
+	// for the persisted state and the log emitted by the Run worker.
+	canceled := errors.Is(runErr, context.Canceled) && integrity == ""
 	s.updateExperiment(experiment.ID, func(current *model.Experiment) {
 		current.FinishedAt = finished
 		current.PhaseName = ""
@@ -536,7 +539,7 @@ func (s *Server) runScenario(parentCtx context.Context, experiment model.Experim
 		switch {
 		case resultErr == nil:
 			current.State = "completed"
-		case errors.Is(runErr, context.Canceled) && integrity == "":
+		case canceled:
 			current.State = "canceled"
 			if cleanupErr != nil {
 				current.Error = resultErr.Error()
@@ -546,7 +549,7 @@ func (s *Server) runScenario(parentCtx context.Context, experiment model.Experim
 			current.Error = resultErr.Error()
 		}
 	})
-	if resultErr != nil && (!errors.Is(runErr, context.Canceled) || cleanupErr != nil) {
+	if resultErr != nil && (!canceled || cleanupErr != nil) {
 		s.logger.Error("scenario failed", "run", experiment.ID, "error", resultErr)
 	} else {
 		s.logger.Info("scenario finished", "run", experiment.ID, "result", resultErr)
@@ -1846,6 +1849,7 @@ func (s *Server) updateExperimentContext(ctx context.Context, runID string, upda
 		s.state.mu.Unlock()
 		return nil
 	}
+	wasQueued := experiment.State == "queued"
 	update(&experiment)
 	if s.config.RunWorkers && (experiment.State == "completed" || experiment.State == "failed" || experiment.State == "canceled") {
 		// The immutable input remains in scenario.yaml. Queued/active work keeps
@@ -1853,7 +1857,11 @@ func (s *Server) updateExperimentContext(ctx context.Context, runID string, upda
 		experiment.ScenarioYAML = ""
 	}
 	s.state.experiments[runID] = experiment
-	if s.config.RunWorkers {
+	// A queued submission can be canceled without ever starting a worker.
+	// Its metadata alone needs no replay. Ingress independently marks real
+	// telemetry dirty, and an existing obligation must survive cancellation.
+	queueOnly := wasQueued && (experiment.State == "queued" || experiment.State == "canceled")
+	if s.config.RunWorkers && !queueOnly {
 		if s.state.summaryDirty == nil {
 			s.state.summaryDirty = make(map[string]bool)
 		}

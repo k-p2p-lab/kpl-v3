@@ -22,6 +22,26 @@ import (
 	"github.com/k-p2p-lab/kpl-v3/internal/scenario"
 )
 
+func TestStorageAbortLogsFailedRun(t *testing.T) {
+	var logs bytes.Buffer
+	s := New(ServerConfig{DataDir: t.TempDir(), RunMinFreeBytes: ^uint64(0)}, slog.New(slog.NewTextHandler(&logs, nil)))
+	run, _ := resultFixture(t, s, "run-storage-abort", "running", time.Now())
+	s.state.experiments[run.ID] = run
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s.runScenario(ctx, run, scenario.Scenario{Phases: []scenario.Phase{{Action: "wait", Repeat: 1, Duration: "1m"}}})
+
+	s.state.mu.RLock()
+	finished := s.state.experiments[run.ID]
+	s.state.mu.RUnlock()
+	if ctx.Err() != nil || finished.State != "failed" || finished.DataState != "incomplete" || !strings.Contains(finished.IntegrityError, errRunStorageFull.Error()) {
+		t.Fatalf("unexpected storage abort: state=%s data=%s integrity=%q ctx=%v", finished.State, finished.DataState, finished.IntegrityError, ctx.Err())
+	}
+	if !strings.Contains(logs.String(), `level=ERROR msg="scenario failed"`) || strings.Contains(logs.String(), `msg="scenario finished"`) {
+		t.Fatalf("storage cancellation was not logged as a failure: %s", logs.String())
+	}
+}
+
 func TestWaitReadyRequiresMinimumNodeCount(t *testing.T) {
 	server := newLifecycleTestController(t)
 	runID := "run-min-count"

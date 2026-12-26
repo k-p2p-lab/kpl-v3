@@ -186,6 +186,7 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 		// boundary against the same validated snapshot as a full rebuild.
 		return s.publishJournalIndex(ctx, id, snapshot, nil)
 	}
+	snapshot.journalProgress = replayProgressFor(ctx, id, replayIndexEvents)
 	source := s.workerSnapshotSource([]*resultSnapshot{snapshot})
 	stage := []byte("rebuild-" + rand.Text())
 	// A staging bucket is never used for admission until the captured source
@@ -346,7 +347,9 @@ func (s *Server) rebuildJournalIndex(ctx context.Context, id string) error {
 // The build lock keeps both buckets stable. Release persistMu and the file
 // between pages so other Runs can continue recording during a large upgrade.
 func (s *Server) verifyLegacyJournalKeys(ctx context.Context, path string, stage []byte) error {
+	advance := replayProgressFor(ctx, filepath.Base(path), replayLegacyReceipts)
 	var next []byte
+	var checked int64
 	for {
 		if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
 			return err
@@ -356,6 +359,12 @@ func (s *Server) verifyLegacyJournalKeys(ctx context.Context, path string, stage
 		s.state.persistMu.Unlock()
 		if err != nil || next == nil {
 			return err
+		}
+		// A non-nil cursor means the entire preceding page matched.
+		// Reading the last event can be minutes behind this scan.
+		if advance != nil {
+			checked += journalKeyPageSize
+			advance(checked)
 		}
 	}
 }

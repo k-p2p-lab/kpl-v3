@@ -49,6 +49,12 @@ func (s *Server) archiveProgress() {
 	s.archiveStatusMu.Unlock()
 }
 
+// The status API and the queue must agree on progress. The caller holds
+// archiveStatusMu. Pauses for a running experiment never count as stalls.
+func (s *Server) archiveStalledLocked() bool {
+	return s.archiveChecking && archivePhaseCanStall(s.archivePhase) && !s.archiveLastProgressAt.IsZero() && time.Since(s.archiveLastProgressAt) > archiveStallAfter
+}
+
 func archivePhaseCanStall(phase string) bool {
 	switch phase {
 	case "discovering", "copying", "verifying", "publishing", "deleting":

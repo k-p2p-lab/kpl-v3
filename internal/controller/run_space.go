@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/k-p2p-lab/kpl-v3/internal/model"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,32 +25,99 @@ func (s *Server) runStorageFree() (uint64, error) {
 	return stat.Bavail * uint64(stat.Bsize), nil
 }
 func (s *Server) checkRunStorage() error {
+	_, err := s.runStorageHeadroom()
+	return err
+}
+
+func (s *Server) runStorageHeadroom() (uint64, error) {
 	if s.config.RunMinFreeBytes == 0 {
-		return nil
+		return 0, nil
 	}
 	free, err := s.runStorageFree()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if free < s.config.RunMinFreeBytes {
-		return fmt.Errorf("%w: %d bytes available; %d required before starting a run", errRunStorageFull, free, s.config.RunMinFreeBytes)
+		return 0, fmt.Errorf("%w: %d bytes available, minimum is %d bytes", errRunStorageFull, free, s.config.RunMinFreeBytes)
 	}
-	return nil
+	return free - s.config.RunMinFreeBytes, nil
 }
-func (s *Server) waitRunStorage(ctx context.Context, id string) error {
-	waiting := false
-	for {
-		err := s.checkRunStorage()
-		if err == nil {
-			return nil
+
+// Only this submission's completed iterations contribute to the estimate.
+// The identity index consumes local space but stays local after archiving.
+type repetitionStorage struct {
+	peakBytes uint64
+	localLogs []string
+}
+
+func (s *Server) localRunBytes(id string) (total uint64, canArchive bool) {
+	root, err := s.analysisDirectory(id)
+	if err != nil {
+		return 0, false
+	}
+	defer root.Close()
+	entries, err := localRunEntries(root)
+	if err != nil {
+		return 0, false
+	}
+	hasLogs := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != journalIndexFile && !isRunLog(name) && !logSegment(name, "events.jsonl") && !logSegment(name, "observations.jsonl") {
+			continue
 		}
-		if !errors.Is(err, errRunStorageFull) {
+		info, err := root.Lstat(name)
+		if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			total += uint64(info.Size())
+			hasLogs = hasLogs || name != journalIndexFile
+		}
+	}
+	// A failed transfer may leave sealed segments on disk indefinitely.
+	// An error for a different Run must not prevent these logs from moving.
+	return total, hasLogs && readRunArchiveStatus(root).Error == ""
+}
+
+func (s *Server) waitRunStorage(ctx context.Context, id string, storage *repetitionStorage) error {
+	if s.config.RunMinFreeBytes == 0 {
+		return ctx.Err()
+	}
+	previous := ""
+	for {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !waiting {
-			s.updateExperiment(id, func(run *model.Experiment) { run.PhaseName = "Waiting for local result storage" })
-			s.logger.Warn("batch waiting for local result storage", "run", id, "error", err)
-			waiting = true
+		headroom, err := s.runStorageHeadroom()
+		phase := "Waiting for local result storage"
+		if err == nil {
+			// Starting the next Run pauses archive transfers. Leave the queue
+			// idle under pressure only while an earlier log can release space.
+			for headroom < storage.peakBytes && len(storage.localLogs) != 0 {
+				last := len(storage.localLogs) - 1
+				if _, pending := s.localRunBytes(storage.localLogs[last]); pending {
+					break
+				}
+				storage.localLogs = storage.localLogs[:last]
+			}
+			if headroom >= storage.peakBytes || len(storage.localLogs) == 0 {
+				return nil
+			}
+			// An estimate must not turn a failed archive into an admission
+			// requirement. The configured minimum above is always enforced.
+			s.archiveStatusMu.RLock()
+			kind, stalled := s.archiveErrorKind, s.archiveStalledLocked()
+			s.archiveStatusMu.RUnlock()
+			if kind == "unavailable" || kind == "local" || stalled {
+				s.logger.Warn("cannot free estimated space through archive", "run", id, "headroomBytes", headroom, "previousPeakBytes", storage.peakBytes, "kind", kind, "stalled", stalled)
+				return nil
+			}
+			phase += " (previous iterations awaiting archive)"
+		} else if !errors.Is(err, errRunStorageFull) {
+			return err
+		}
+		if phase != previous {
+			s.state.setQueuedPhase(id, phase)
+			s.logger.Warn("batch waiting for local result storage", "run", id, "headroomBytes", headroom, "previousPeakBytes", storage.peakBytes, "error", err)
+			previous = phase
 		}
 		if err := sleepContext(ctx, time.Second); err != nil {
 			return err
@@ -95,7 +161,7 @@ func (s *Server) handleResultStorage(w http.ResponseWriter, r *http.Request) {
 	result.ErrorKind = s.archiveErrorKind
 	result.Phase = s.archivePhase
 	result.LastProgressAt = s.archiveLastProgressAt
-	result.Stalled = result.Checking && archivePhaseCanStall(result.Phase) && !result.LastProgressAt.IsZero() && time.Since(result.LastProgressAt) > archiveStallAfter
+	result.Stalled = s.archiveStalledLocked()
 	s.archiveStatusMu.RUnlock()
 	if err != nil {
 		result.Error = "Cannot inspect local result storage: " + err.Error()

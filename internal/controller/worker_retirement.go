@@ -104,24 +104,27 @@ func (s *Server) retireRunRuntimeWithCleanup(ctx context.Context, id string, rel
 		return err
 	}
 	if hasSummary {
-		// A restarted Controller has no hot counter or Node projection. Keep
-		// already retired evidence, and prefer complete replay totals over a
-		// possibly empty or partial parent counter cache.
-		if !summary.Retired {
+		root, err := os.OpenRoot(filepath.Join(s.config.DataDir, currentRunsDirectory, id))
+		if err != nil {
+			s.state.persistMu.Unlock()
+			return err
+		}
+		if summary.Retired {
+			// A retry can observe the previous rename even if its directory
+			// sync failed. Confirm durability without replacing sealed data.
+			err = syncRunDirectory(root)
+		} else {
+			// A cold Controller may have no hot counters. Prefer complete
+			// replay totals over a partial or empty parent projection.
 			if summary.CountersComplete {
 				summary.Counters = mergeWorkerCounterProjection(counters, summary.Counters)
 			} else if len(summary.Counters) == 0 {
 				summary.Counters = counters
 			}
 			summary.Nodes = countRetiredNodes(terminal)
+			summary.Retired = true
+			err = summary.persist(root)
 		}
-		summary.Retired = true
-		root, err := os.OpenRoot(filepath.Join(s.config.DataDir, currentRunsDirectory, id))
-		if err != nil {
-			s.state.persistMu.Unlock()
-			return err
-		}
-		err = summary.persist(root)
 		root.Close()
 		if err != nil {
 			s.state.persistMu.Unlock()
@@ -240,46 +243,53 @@ func (s *Server) retireRunRuntimeWithCleanup(ctx context.Context, id string, rel
 	return nil
 }
 
-func (s *Server) waitRunTerminalEvidence(ctx context.Context, id string) error {
+func (s *Server) waitRunTerminalEvidence(ctx context.Context, ids ...string) error {
+	runs := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		runs[id] = true
+	}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("terminal Peer cleanup evidence is still unavailable for %s: %w", id, err)
-		}
-		if err := s.refreshAgentState(ctx, id); err != nil {
 			return err
 		}
-		s.state.mu.RLock()
-		pending := false
-		for _, node := range s.state.nodes {
-			if node.RunID == id && (nodeHasLiveState(node) || node.Metadata["cleanupComplete"] != "true") {
-				pending = true
-				break
-			}
+		if err := s.refreshAgentState(ctx, ids...); err != nil {
+			return err
 		}
-		for nodeID := range s.state.reservations {
-			if strings.HasPrefix(nodeID, id+"-") {
-				pending = true
-				break
-			}
-		}
-		for _, uncertain := range s.state.uncertainCreates {
-			if uncertain.runID == id {
-				pending = true
-				break
-			}
-		}
-		s.state.mu.RUnlock()
-		if !pending {
+		pending := s.state.pendingTerminalRun(runs)
+		if pending == "" {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("terminal Peer cleanup evidence is still unavailable for %s: %w", id, ctx.Err())
+			return fmt.Errorf("terminal Peer cleanup evidence is still unavailable for %s: %w", pending, ctx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+func (s *state) pendingTerminalRun(runs map[string]bool) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, node := range s.nodes {
+		if runs[node.RunID] && (nodeHasLiveState(node) || node.Metadata["cleanupComplete"] != "true") {
+			return node.RunID
+		}
+	}
+	for nodeID := range s.reservations {
+		for id := range runs {
+			if strings.HasPrefix(nodeID, id+"-") {
+				return id
+			}
+		}
+	}
+	for _, uncertain := range s.uncertainCreates {
+		if runs[uncertain.runID] {
+			return uncertain.runID
+		}
+	}
+	return ""
 }
 
 func compactRetiredNode(node model.Node) model.Node {

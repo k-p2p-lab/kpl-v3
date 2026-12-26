@@ -261,6 +261,49 @@ func TestQueueCleanupEntryHonorsCanceledAdmissionLock(t *testing.T) {
 	}
 }
 
+func TestWorkerQueueCleanupKeepsCommittedProgressOnCancellation(t *testing.T) {
+	f := newRecoveredCleanupFixture(t)
+	s := f.server
+	s.queueCleanup = []string{firstRecoveredRun, secondRecoveredRun}
+	if err := s.persistQueueCleanupLocked(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	resets := 0
+	s.logger = slog.New(summaryBoundaryLogHandler{handle: func(record slog.Record) error {
+		if record.Message == "experiment runtime reset verified" {
+			resets++
+			if resets == 2 {
+				// Idle maintenance can yield to new work at this boundary.
+				cancel()
+			}
+		}
+		return nil
+	}})
+	if err := s.waitQueueCleanup(ctx, "", scenario.Scenario{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cleanup did not yield: %v", err)
+	}
+	pending, err := s.pendingWorkCleanupIDs()
+	want := []string{secondRecoveredRun}
+	if err != nil || !slices.Equal(pending, want) || !slices.Equal(s.queueCleanup, want) {
+		t.Fatalf("cancellation lost cleanup progress: durable=%v live=%v err=%v", pending, s.queueCleanup, err)
+	}
+	var first model.Experiment
+	raw, err := os.ReadFile(filepath.Join(s.config.DataDir, currentRunsDirectory, firstRecoveredRun, "experiment.json"))
+	if err != nil || json.Unmarshal(raw, &first) != nil || first.CleanupState != "complete" {
+		t.Fatalf("first marker cleared without saved cleanup: %v, %+v", err, first)
+	}
+	if err := s.waitQueueCleanup(t.Context(), "", scenario.Scenario{}); err != nil {
+		t.Fatal(err)
+	}
+	f.requireCommands(t, []string{
+		"fence " + firstRecoveredRun, "fence " + secondRecoveredRun,
+		"drain " + firstRecoveredRun, "drain " + secondRecoveredRun,
+		"fence " + secondRecoveredRun, "drain " + secondRecoveredRun,
+	})
+}
+
 func TestWorkerQueueCleanupRetainsBarrierUntilFinalMetadata(t *testing.T) {
 	s, id, _ := summaryFreshnessFixture(t, time.Time{})
 	s.config.RunWorkers = true

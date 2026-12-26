@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/k-p2p-lab/kpl-v3/internal/contextlock"
@@ -227,11 +228,26 @@ func (s *Server) runRepeatedScenarios(ctx context.Context, batch *repeatBatch, e
 		s.cancelQueuedIterations(experiments, reason)
 		return
 	}
-	if err := s.waitQueueCleanup(ctx, experiments[0].ID, spec); err != nil {
-		s.cancelQueuedIterations(experiments, "Experiment submission was canceled while waiting for previous Peer cleanup")
+	// A Retry can include the same IDs as a canceled predecessor's cleanup.
+	// Count only confirmations committed in this FIFO turn. An older saved
+	// status cannot stand in for fresh Agent acknowledgements.
+	var confirmed map[string]bool
+	if len(batch.cleanupRuns) != 0 {
+		confirmed = make(map[string]bool)
+	}
+	if err := s.waitQueueCleanupTracking(ctx, experiments[0].ID, spec, confirmed); err != nil {
+		reason := "Experiment submission was canceled while waiting for previous Peer cleanup"
+		if ctx.Err() == nil {
+			reason = "Cannot finish previous Peer cleanup: " + err.Error()
+		}
+		s.cancelQueuedIterations(experiments, reason)
 		return
 	}
+	if len(confirmed) != 0 {
+		batch.cleanupRuns = slices.DeleteFunc(batch.cleanupRuns, func(id string) bool { return confirmed[id] })
+	}
 	if len(batch.cleanupRuns) > 0 {
+		s.state.setQueuedPhase(experiments[0].ID, "Waiting for previous Peer cleanup")
 		if err := s.cleanupBeforeResume(ctx, batch.cleanupRuns, spec); err != nil {
 			s.cancelMu.Lock()
 			for _, id := range batch.cleanupRuns {
@@ -248,7 +264,9 @@ func (s *Server) runRepeatedScenarios(ctx context.Context, batch *repeatBatch, e
 			s.cancelQueuedIterations(experiments, "Cannot continue batch: "+err.Error())
 			return
 		}
+		s.state.setQueuedPhase(experiments[0].ID, "")
 	}
+	var storage repetitionStorage
 	for index, experiment := range experiments {
 		if err := ctx.Err(); err != nil {
 			s.cancelQueuedIterations(experiments[index:], "Repetition batch was canceled before this iteration started")
@@ -266,7 +284,7 @@ func (s *Server) runRepeatedScenarios(ctx context.Context, batch *repeatBatch, e
 			return
 		}
 		if experiment.State == "queued" {
-			if err := s.waitRunStorage(ctx, experiment.ID); err != nil {
+			if err := s.waitRunStorage(ctx, experiment.ID, &storage); err != nil {
 				s.cancelQueuedIterations(experiments[index:], "Cannot start next run: "+err.Error())
 				return
 			}
@@ -317,6 +335,13 @@ func (s *Server) runRepeatedScenarios(ctx context.Context, batch *repeatBatch, e
 			batch.cancel()
 			s.cancelQueuedIterations(experiments[index+1:], fmt.Sprintf("Not started because iteration %d ended as %s", experiment.Iteration, finished.State))
 			return
+		}
+		if s.config.RunMinFreeBytes != 0 && index+1 < len(experiments) {
+			size, pending := s.localRunBytes(experiment.ID)
+			storage.peakBytes = max(storage.peakBytes, size)
+			if pending {
+				storage.localLogs = append(storage.localLogs, experiment.ID)
+			}
 		}
 	}
 }

@@ -23,10 +23,16 @@ func (snapshot *resultSnapshot) releaseArchiveReader() {
 // the pinned file handles but acquire the I/O slot per block instead: retaining
 // one slot per batch member would prevent capturing a third archived Run.
 func (s *Server) workerSnapshotSource(snapshots []*resultSnapshot) workerproc.Handler {
+	usesArchive := false
 	for _, snapshot := range snapshots {
+		usesArchive = usesArchive || snapshot.releaseArchiveRead != nil
 		snapshot.releaseArchiveReader()
 	}
 	source := workerSourceHandler(snapshots)
+	// A local-only replay must not queue behind unrelated NAS downloads.
+	if !usesArchive {
+		return source
+	}
 	return func(ctx context.Context, method string, data json.RawMessage) (any, error) {
 		select {
 		case s.archiveReadSlots <- struct{}{}:
@@ -104,6 +110,9 @@ func workerSourceHandler(snapshots []*resultSnapshot) workerproc.Handler {
 		}
 		if int64(n) != length {
 			return nil, io.ErrUnexpectedEOF
+		}
+		if progress := snapshots[request.Snapshot].journalProgress; progress != nil && file.name == "events.jsonl" && n > 0 {
+			progress(request.Offset + int64(n))
 		}
 		return workerSourceBytes{Data: buffer[:n], EOF: errors.Is(err, io.EOF) || request.Offset+int64(n) >= file.size}, nil
 	}

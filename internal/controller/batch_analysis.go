@@ -171,6 +171,10 @@ func (s *Server) batchMembers(ctx context.Context, id string) ([]savedResult, er
 }
 
 func (s *Server) allBatchMembers(ctx context.Context, id string) ([]savedResult, error) {
+	return s.scanBatchMembers(ctx, id, false)
+}
+
+func (s *Server) scanBatchMembers(ctx context.Context, id string, forAdmission bool) ([]savedResult, error) {
 	if !validResultID(id) {
 		return nil, errResultNotFound
 	}
@@ -187,6 +191,10 @@ func (s *Server) allBatchMembers(ctx context.Context, id string) ([]savedResult,
 		return nil, err
 	}
 	defer dir.Close()
+	query := savedResultQuery{}
+	if forAdmission {
+		query.admissionBatch = id
+	}
 	members := []savedResult{}
 	for {
 		entries, readErr := dir.ReadDir(100)
@@ -197,7 +205,7 @@ func (s *Server) allBatchMembers(ctx context.Context, id string) ([]savedResult,
 			if !entry.IsDir() || !validResultID(entry.Name()) {
 				continue
 			}
-			member, err := s.readSavedResultContext(ctx, root, entry.Name(), false)
+			member, err := s.readSavedResultContext(ctx, root, entry.Name(), query)
 			if err != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
 			}

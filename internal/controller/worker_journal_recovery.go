@@ -415,7 +415,15 @@ func (s *Server) publishJournalIndex(ctx context.Context, id string, snapshot *r
 	defer root.Close()
 	defer db.Close()
 	revision, err := eventRevisionAt(root, id)
-	if err != nil || revision != snapshot.result.SourceRevision {
+	unchanged := revision == snapshot.result.SourceRevision
+	if err == nil && !unchanged && snapshot.journalSource != "" {
+		// A verified archive move keeps the logical source revision, even
+		// though the worker read the old inode. A new tail invalidates it.
+		var current string
+		current, err = sourceRevisionAt(root, id)
+		unchanged = current == snapshot.journalSource
+	}
+	if err != nil || !unchanged {
 		return errors.Join(err, errors.New("telemetry index source changed during reconstruction"))
 	}
 	return db.Update(func(tx *bolt.Tx) error {
@@ -449,7 +457,22 @@ func (s *Server) publishJournalIndex(ctx context.Context, id string, snapshot *r
 func journalIndexCleanAndReady(path string) (bool, error) {
 	root, db, err := openJournalIndexMode(path, true)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		// A canceled attempt can have metadata but no events. With no
+		// receipts, pending write or journal to recover, the first event
+		// can initialize its index under the same persistence lock.
+		root, err := os.OpenRoot(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		defer root.Close()
+		if _, err := root.Lstat(journalPendingFile); !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		sources, err := journalHasSources(root, filepath.Base(path))
+		return !sources && err == nil, err
 	}
 	if err != nil {
 		return false, err

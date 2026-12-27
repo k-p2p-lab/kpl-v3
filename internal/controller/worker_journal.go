@@ -92,6 +92,14 @@ func (s *state) publishJournalEvents(runID string, accepted []model.TraceEvent) 
 }
 
 func (s *Server) publishWorkerSummaryContext(ctx context.Context, summary runWorkerSummary) error {
+	return s.storeWorkerSummary(ctx, summary, nil)
+}
+
+func (s *Server) storeWorkerSummary(ctx context.Context, summary runWorkerSummary, snapshot *resultSnapshot) error {
+	if snapshot != nil && (summary.RunID != snapshot.result.ID || summary.SourceRevision == "" ||
+		summary.SourceRevision != snapshot.result.SourceRevision || summary.EventRevision != eventRevisionOf(snapshot.files)) {
+		return errors.New("worker summary does not match its captured input")
+	}
 	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
 		return err
 	}
@@ -121,6 +129,12 @@ func (s *Server) publishWorkerSummaryContext(ctx context.Context, summary runWor
 	currentEvents, eventSize, err := eventInputAt(root, summary.RunID)
 	if err != nil {
 		return err
+	}
+	// Archiving can move the open journal while a summary worker reads it.
+	// Only a parent-captured snapshot with the same verified logical source
+	// can adopt the new file identity. Live workers must match it directly.
+	if snapshot != nil && summary.Cursor == eventSize {
+		summary.EventRevision = currentEvents
 	}
 	complete = complete && summary.EventRevision != "" && summary.EventRevision == currentEvents && summary.Cursor == eventSize
 	// Only the parent can bind a complete projection to the current logical
@@ -200,28 +214,33 @@ func (s *state) workerMetricSummary(id string) (runWorkerSummary, bool) {
 }
 
 func (s *Server) loadWorkerSummaries() error {
+	return s.loadWorkerSummariesContext(context.Background())
+}
+
+func (s *Server) loadWorkerSummariesContext(ctx context.Context) error {
 	// Retired payloads stay on disk. Only refresh obligations need to be queued;
 	// no list of all historical summaries is retained in the service heap.
-	return s.state.walkWorkerSummaries(nil, func(summary runWorkerSummary) error {
-		current, err := s.runSourceRevision(summary.RunID)
-		dirty := err != nil || current != summary.SourceRevision || summary.EventRevision == "" || !summary.Retired
+	return s.state.walkWorkerSummaries(ctx, nil, func(summary runWorkerSummary) error {
 		if summary.Retired && summary.EventRevision != "" {
-			s.state.persistMu.Lock()
+			if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
+				return err
+			}
 			rebased, rebaseErr := s.state.rebaseRetiredWorkerSummaryLocked(summary.RunID, time.Now().UTC())
 			s.state.persistMu.Unlock()
 			if rebaseErr != nil {
 				s.logger.Warn("rebase sealed runtime summary", "run", summary.RunID, "error", rebaseErr)
 			}
-			dirty = !rebased
+			// A successful rebase already scheduled the latest on-disk deadline.
+			if rebased {
+				return nil
+			}
 		}
 		s.state.mu.Lock()
 		defer s.state.mu.Unlock()
-		if dirty {
-			if s.state.summaryDirty == nil {
-				s.state.summaryDirty = make(map[string]bool)
-			}
-			s.state.summaryDirty[summary.RunID] = true
+		if s.state.summaryDirty == nil {
+			s.state.summaryDirty = make(map[string]bool)
 		}
+		s.state.summaryDirty[summary.RunID] = true
 		if !summary.NextRefreshAt.IsZero() {
 			if s.state.summaryDue == nil {
 				s.state.summaryDue = make(map[string]time.Time)

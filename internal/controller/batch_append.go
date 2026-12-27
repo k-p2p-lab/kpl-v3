@@ -283,7 +283,7 @@ func (s *Server) AppendScenarioBatch(parent context.Context, id string, addition
 	if err != nil {
 		return model.Experiment{}, err
 	}
-	all, err := s.allBatchMembers(parent, id)
+	all, err := s.scanBatchMembers(parent, id, true)
 	if err != nil {
 		return model.Experiment{}, err
 	}
@@ -321,6 +321,7 @@ func (s *Server) AppendScenarioBatch(parent context.Context, id string, addition
 	}
 	var raw []byte
 	for _, member := range members {
+		batch.completedIDs = append(batch.completedIDs, member.ID)
 		root, err := s.analysisDirectory(member.ID)
 		if err != nil {
 			return model.Experiment{}, err

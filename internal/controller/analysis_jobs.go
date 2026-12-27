@@ -326,7 +326,7 @@ func (s *Server) startAnalysisJobExpected(ctx context.Context, id string, refres
 	if err != nil {
 		return analysisJobStatus{}, err
 	}
-	result, err := s.readSavedResultContext(ctx, runs, id, false)
+	result, err := s.readSavedResultContext(ctx, runs, id, savedResultQuery{})
 	_ = runs.Close()
 	if err != nil {
 		return analysisJobStatus{}, err

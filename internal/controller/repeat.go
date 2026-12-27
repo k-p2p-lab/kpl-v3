@@ -20,13 +20,14 @@ const maxScenarioRepetitions = 100
 // stopping a queued member or a just-completed iteration cancels the remainder.
 // Server.cancelMu protects the map containing these batches.
 type repeatBatch struct {
-	executionID string
-	cancel      context.CancelFunc
-	repetitions int
-	members     []string
-	cleanupRuns []string
-	slot        *workSlot
-	queuedIDs   []string
+	executionID  string
+	cancel       context.CancelFunc
+	repetitions  int
+	members      []string
+	completedIDs []string
+	cleanupRuns  []string
+	slot         *workSlot
+	queuedIDs    []string
 }
 
 func (s *Server) cancelRepeatLocked(runID string) bool {
@@ -267,6 +268,7 @@ func (s *Server) runRepeatedScenarios(ctx context.Context, batch *repeatBatch, e
 		s.state.setQueuedPhase(experiments[0].ID, "")
 	}
 	var storage repetitionStorage
+	s.observeRepetitionStorage(&storage, batch.completedIDs...)
 	for index, experiment := range experiments {
 		if err := ctx.Err(); err != nil {
 			s.cancelQueuedIterations(experiments[index:], "Repetition batch was canceled before this iteration started")
@@ -336,12 +338,8 @@ func (s *Server) runRepeatedScenarios(ctx context.Context, batch *repeatBatch, e
 			s.cancelQueuedIterations(experiments[index+1:], fmt.Sprintf("Not started because iteration %d ended as %s", experiment.Iteration, finished.State))
 			return
 		}
-		if s.config.RunMinFreeBytes != 0 && index+1 < len(experiments) {
-			size, pending := s.localRunBytes(experiment.ID)
-			storage.peakBytes = max(storage.peakBytes, size)
-			if pending {
-				storage.localLogs = append(storage.localLogs, experiment.ID)
-			}
+		if index+1 < len(experiments) {
+			s.observeRepetitionStorage(&storage, experiment.ID)
 		}
 	}
 }

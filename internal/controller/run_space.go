@@ -43,11 +43,26 @@ func (s *Server) runStorageHeadroom() (uint64, error) {
 	return free - s.config.RunMinFreeBytes, nil
 }
 
-// Only this submission's completed iterations contribute to the estimate.
+// Only this batch's completed iterations contribute to the estimate.
 // The identity index consumes local space but stays local after archiving.
 type repetitionStorage struct {
 	peakBytes uint64
 	localLogs []string
+}
+
+// Inspect local files only once the submission reaches the queue head.
+// Logs from before an append, resume or retry may already have moved.
+func (s *Server) observeRepetitionStorage(storage *repetitionStorage, ids ...string) {
+	if s.config.RunMinFreeBytes == 0 {
+		return
+	}
+	for _, id := range ids {
+		size, pending := s.localRunBytes(id)
+		storage.peakBytes = max(storage.peakBytes, size)
+		if pending {
+			storage.localLogs = append(storage.localLogs, id)
+		}
+	}
 }
 
 func (s *Server) localRunBytes(id string) (total uint64, canArchive bool) {

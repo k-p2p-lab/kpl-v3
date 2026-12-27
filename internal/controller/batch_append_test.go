@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -50,6 +51,35 @@ func appendRequest(s *Server, ctx context.Context, id, body string) *httptest.Re
 	r := httptest.NewRecorder()
 	s.apiTestHandler(ctx).ServeHTTP(r, httptest.NewRequest("POST", "/api/v1/result-batches/"+id+"/append", strings.NewReader(body)))
 	return r
+}
+
+func TestBatchAdmissionPreservesMembershipWithoutAnalysisRevisions(t *testing.T) {
+	s := newLifecycleTestController(t)
+	first := completedAppendBatch(t, s, 2)
+	id := first[0].BatchID
+	if _, err := s.AppendScenarioBatch(t.Context(), id, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	waitRepetitions(t, s)
+	archiveTestRun(t, s, first[0].ID)
+	resultFixture(t, s, "unrelated", "completed", time.Now())
+
+	// Admission needs the same committed iterations, including the updated
+	// count on the archived Run, but never uses analysis input revisions.
+	full, err := s.allBatchMembers(t.Context(), id)
+	if err != nil || len(full) != 3 {
+		t.Fatalf("analysis members=%d err=%v", len(full), err)
+	}
+	for i := range full {
+		if full[i].Repetitions != 3 || full[i].SourceRevision == "" {
+			t.Fatalf("incomplete analysis member %s", full[i].ID)
+		}
+		full[i].SourceRevision = ""
+	}
+	got, err := s.scanBatchMembers(t.Context(), id, true)
+	if err != nil || !reflect.DeepEqual(got, full) {
+		t.Fatalf("admission changed membership or computed analysis revisions: members=%d err=%v", len(got), err)
+	}
 }
 
 func TestAppendTenCompletedRunsIncludesAllTwentyInStatistics(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,16 +47,27 @@ func TestJournalRecoveryReadyIndexDoesNotTakeWriterLock(t *testing.T) {
 }
 
 func TestJournalRecoveryFastPathPreservesPendingTransactions(t *testing.T) {
-	for _, mode := range []string{"before-write", "partial-write", "after-fsync", "legacy-intent"} {
+	for _, mode := range []string{"before-write", "before-write-without-index", "partial-write", "after-fsync", "legacy-intent"} {
 		t.Run(mode, func(t *testing.T) {
 			directory := t.TempDir()
-			command := exec.Command(os.Args[0], "-test.run=^TestJournalWALCrashHelper$", "--", "journal-wal-crash", directory, mode)
+			point, withoutIndex := strings.CutSuffix(mode, "-without-index")
+			command := exec.Command(os.Args[0], "-test.run=^TestJournalWALCrashHelper$", "--", "journal-wal-crash", directory, point)
 			if err := command.Run(); err == nil || command.ProcessState.ExitCode() != 23 {
 				t.Fatalf("crash fixture did not retain its intent: %v", err)
+			}
+			if withoutIndex {
+				// The pending batch alone makes this an occupied journal.
+				if err := os.Remove(filepath.Join(directory, currentRunsDirectory, "run", journalIndexFile)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			s := New(ServerConfig{DataDir: directory, RunWorkers: true}, nil)
 			if err := s.rebuildJournalIndex(t.Context(), "run"); err != nil {
 				t.Fatal(err)
+			}
+			// Check recovery before the next ingress can finish it implicitly.
+			if events := readJournalEvents(t, directory, "run"); len(events) != 1 || events[0].Sequence != 1 {
+				t.Fatalf("pending batch was not restored before ingress: %+v", events)
 			}
 			if err := s.state.appendEvents(model.EventBatch{Events: []model.TraceEvent{journalTestEvent("run", 1)}}); err != nil {
 				t.Fatal(err)

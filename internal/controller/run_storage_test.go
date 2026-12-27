@@ -405,6 +405,68 @@ phases:
 	}
 }
 
+func TestContinuedBatchEstimatesSpaceFromCompletedIterationsOnly(t *testing.T) {
+	for _, action := range []string{"append", "retry", "resume"} {
+		t.Run(action, func(t *testing.T) {
+			s := newLifecycleTestController(t)
+			s.config.RunMinFreeBytes = 1
+			states := []string{"completed", "failed"}
+			if action != "append" {
+				states = append(states, "canceled")
+			}
+			for i, state := range states {
+				run := model.Experiment{ID: state, State: state, BatchID: "group", Iteration: i + 1, Repetitions: len(states), FinishedAt: time.Now().UTC()}
+				if state != "canceled" {
+					run.StartedAt = run.FinishedAt.Add(-time.Minute)
+				}
+				if action == "append" {
+					// A successful retry leaves the failed attempt downloadable.
+					run.Iteration, run.Repetitions = 1, 1
+					if state == "completed" {
+						run.PreviousRunIDs = []string{"failed"}
+					}
+				}
+				if err := s.persistManifest(run, []byte(queueShortScenario)); err != nil {
+					t.Fatal(err)
+				}
+				if state != "canceled" {
+					file := filepath.Join(s.config.DataDir, currentRunsDirectory, run.ID, "observations.jsonl")
+					if err := os.WriteFile(file, bytes.Repeat([]byte("{}\n"), i+1), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// Hold the queue head so admission is complete but no files have
+			// been moved or created by the new execution.
+			queueRun(t, s, queueLongScenario, 1)
+			var next model.Experiment
+			var err error
+			switch action {
+			case "append":
+				next, err = s.AppendScenarioBatch(t.Context(), "group", 1, 1)
+			case "retry":
+				next, err = s.RetryScenarioBatch(t.Context(), "group")
+			case "resume":
+				next, err = s.ResumeScenarioBatch(t.Context(), "group")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.cancelMu.Lock()
+			batch := s.repeatBatches[next.ID]
+			s.cancelMu.Unlock()
+			if batch == nil {
+				t.Fatal("missing queued batch")
+			}
+			var storage repetitionStorage
+			s.observeRepetitionStorage(&storage, batch.completedIDs...)
+			if storage.peakBytes != 3 || len(storage.localLogs) != 1 || storage.localLogs[0] != "completed" {
+				t.Fatalf("unexpected prior local logs: %+v", storage)
+			}
+		})
+	}
+}
+
 func TestRepetitionStorageWaitsOnlyForLocalLogs(t *testing.T) {
 	s := New(ServerConfig{DataDir: t.TempDir(), RunMinFreeBytes: 1}, nil)
 	const id = "previous"

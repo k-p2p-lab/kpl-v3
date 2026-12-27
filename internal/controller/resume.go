@@ -127,7 +127,7 @@ func (s *Server) resumeScenarioBatchExpected(parent context.Context, id string, 
 	if recoveryErr != nil {
 		return model.Experiment{}, recoveryErr
 	}
-	allMembers, err := s.allBatchMembers(parent, id)
+	allMembers, err := s.scanBatchMembers(parent, id, true)
 	if err != nil && !(retry && errors.Is(err, errResultNotFound)) {
 		return model.Experiment{}, err
 	}
@@ -271,10 +271,11 @@ func (s *Server) resumeScenarioBatchExpected(parent context.Context, id string, 
 		}
 	}
 	for _, member := range members {
+		if member.State == "completed" {
+			batch.completedIDs = append(batch.completedIDs, member.ID)
+			continue
+		}
 		if retry {
-			if member.State == "completed" {
-				continue
-			}
 			if member.State != "failed" && member.State != "canceled" && member.State != "interrupted" && member.State != "missing" {
 				return model.Experiment{}, errBatchNotResumable
 			}

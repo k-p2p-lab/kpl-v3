@@ -146,10 +146,19 @@ func TestCancelingQueuedBatchDoesNotScheduleEmptyMetricWorkers(t *testing.T) {
 	if err != nil || !drained || started || !summary.Retired || !summary.EventsComplete || !summary.CountersComplete || summary.Cursor != 0 {
 		t.Fatalf("empty retry summary: worker=%v drain=%v retired=%v cursor=%d err=%v", started, drained, summary.Retired, summary.Cursor, err)
 	}
-	// Metadata alone generates no evidence. Actual ingress must still trigger
-	// a correction even when the recorded start time is missing.
+	indexPath := filepath.Join(s.config.DataDir, currentRunsDirectory, first.ID, journalIndexFile)
+	if _, err := os.Lstat(indexPath); !os.IsNotExist(err) {
+		t.Fatalf("cleanup allocated a journal index for an empty canceled Run: %v", err)
+	}
+	// A late event must create the index on demand and schedule one
+	// correction, even when the recorded start time is missing.
 	event := summaryBoundaryEvent(first.ID)
-	if err := s.state.appendEvents(model.EventBatch{AgentID: event.AgentID, Events: []model.TraceEvent{event}}); err != nil {
+	for range 2 {
+		if err := s.state.appendEvents(model.EventBatch{AgentID: event.AgentID, Events: []model.TraceEvent{event}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(indexPath); err != nil {
 		t.Fatal(err)
 	}
 	if due := s.state.workerSummaryDue(time.Now()); len(due) != 1 || due[0] != first.ID {

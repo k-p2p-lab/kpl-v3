@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"time"
 
@@ -225,7 +224,10 @@ func (s *Server) runWorkerSummaryLoop(ctx context.Context) {
 		s.logger.Error("load retired runtime fences", "error", err)
 		return
 	}
-	if err := s.loadWorkerSummaries(); err != nil {
+	if err := s.loadWorkerSummariesContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.logger.Warn("load sealed runtime summaries", "error", err)
 	}
 	ticker := time.NewTicker(time.Second)
@@ -445,7 +447,7 @@ func (s *Server) computeWorkerSummary(ctx context.Context, id string) error {
 		summary.SourceRevision = snapshot.result.SourceRevision
 		summary.EventRevision = eventRevision
 		summary.CountersComplete = true
-		return s.publishWorkerSummaryContext(ctx, summary)
+		return s.storeWorkerSummary(ctx, summary, snapshot)
 	}
 	snapshot.journalProgress = replayProgressFor(ctx, id, replaySummaryEvents)
 	process, err := workerproc.Start(ctx, "controller-summary", workerSummaryStart{RunID: id, Snapshot: describeWorkerSnapshot(snapshot), EventRevision: eventRevision}, workerBinarySourceHandler(s.workerSnapshotSource([]*resultSnapshot{snapshot})), workerproc.Options{RunID: id, Command: s.workerCommand})
@@ -477,12 +479,5 @@ func (s *Server) computeWorkerSummary(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	current, err := s.runSourceRevisionContext(ctx, id)
-	if err != nil {
-		return err
-	}
-	if current != snapshot.result.SourceRevision {
-		return fmt.Errorf("summary source changed during refresh")
-	}
-	return s.publishWorkerSummaryContext(ctx, summary)
+	return s.storeWorkerSummary(ctx, summary, snapshot)
 }

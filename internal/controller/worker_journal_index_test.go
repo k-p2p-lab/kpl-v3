@@ -619,6 +619,66 @@ func TestJournalPendingPrefixMismatchPreservesEvidenceAndRefusesACK(t *testing.T
 	}
 }
 
+func TestBatchAppendDuringJournalArchive(t *testing.T) {
+	for _, mode := range []string{"unindexed", "legacy", "new tail"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newControllerWorkerFixture(t).server
+			s.state.requestJournalRecovery = nil
+			const id = "previous"
+			run, _ := resultFixture(t, s, id, "completed", time.Now().Add(-time.Minute).UTC())
+			s.state.experiments[id] = run
+			dir := filepath.Join(s.config.DataDir, currentRunsDirectory, id)
+			event := journalTestEvent(id, 7)
+			if mode == "unindexed" {
+				if err := s.state.persistEvents(id, []model.TraceEvent{event}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeLegacyJournalFixture(t, dir, "local", event)
+			}
+			// Archive the previous Run once recovery has pinned the local files.
+			command := s.workerCommand
+			moved := false
+			var moveErr error
+			s.workerCommand = func(kind string) *exec.Cmd {
+				if kind == "controller-journal" {
+					moved = true
+					moveErr = s.archiveRun(t.Context(), id, 0)
+					if moveErr == nil && mode == "new tail" {
+						moveErr = s.state.persistEvents(id, []model.TraceEvent{journalTestEvent(id, 8)})
+					}
+				}
+				return command(kind)
+			}
+			next, err := s.AppendScenarioBatch(t.Context(), id, 3, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitWorkerRuns(t, s)
+			if !moved || moveErr != nil {
+				t.Fatalf("archive during recovery: moved=%v err=%v", moved, moveErr)
+			}
+			rows, err := s.batchMembers(t.Context(), next.BatchID)
+			if err != nil || len(rows) != 4 {
+				t.Fatalf("members=%d err=%v", len(rows), err)
+			}
+			for _, row := range rows {
+				if mode == "new tail" && row.ID != id {
+					if row.State != "canceled" || !row.StartedAt.IsZero() || !strings.Contains(row.CleanupError, "index source changed") {
+						t.Fatalf("accepted stale index: iteration=%d state=%s err=%s", row.Iteration, row.State, row.CleanupError)
+					}
+				} else if row.State != "completed" {
+					t.Fatalf("iteration=%d state=%s err=%s", row.Iteration, row.State, row.CleanupError)
+				}
+			}
+			ready, err := journalIndexCleanAndReady(dir)
+			if err != nil || ready != (mode != "new tail") {
+				t.Fatalf("committed index ready=%v err=%v", ready, err)
+			}
+		})
+	}
+}
+
 func TestLegacyJournalIndexRebuildRunsOutsideMainAndPreservesArchivedSource(t *testing.T) {
 	for _, archive := range []bool{false, true} {
 		t.Run(map[bool]string{false: "local", true: "archive"}[archive], func(t *testing.T) {

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,7 +69,7 @@ func readWorkerSummaryRoot(root *os.Root, id string) (runWorkerSummary, error) {
 	return summary, nil
 }
 
-func (s *state) walkWorkerSummaries(skip map[string]bool, visit func(runWorkerSummary) error) error {
+func (s *state) walkWorkerSummaries(ctx context.Context, skip map[string]bool, visit func(runWorkerSummary) error) error {
 	root, err := os.OpenRoot(filepath.Join(s.dataDir, currentRunsDirectory))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -85,6 +86,9 @@ func (s *state) walkWorkerSummaries(skip map[string]bool, visit func(runWorkerSu
 	for {
 		entries, readErr := dir.ReadDir(128)
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			id := entry.Name()
 			if !entry.IsDir() || !validResultID(id) || skip[id] {
 				continue
@@ -145,5 +149,5 @@ func (s *state) visitWorkerSummaries(visit func(runWorkerSummary) error) error {
 			return err
 		}
 	}
-	return s.walkWorkerSummaries(skip, visit)
+	return s.walkWorkerSummaries(context.Background(), skip, visit)
 }

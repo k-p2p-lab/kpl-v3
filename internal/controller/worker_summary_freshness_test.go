@@ -2,7 +2,9 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -136,6 +138,41 @@ func TestRetiredSummaryRebaseRequiresUnchangedEventsAndUnexpiredWindow(t *testin
 				t.Fatalf("pending event/window correction was hidden or previous summary replaced: mode=%s before=%+v after=%+v dirty=%v", mode, before, after, s.state.summaryDirty[id])
 			}
 		})
+	}
+}
+
+func TestControllerStopCancelsStartupSummaryLoad(t *testing.T) {
+	s, id, before := summaryFreshnessFixture(t, time.Now().Add(time.Hour).UTC())
+	restarted := New(s.config, nil)
+	// Another writer holds the persistence lock when startup reaches the
+	// summary. Shutdown must not wait for an unrelated historical Run.
+	restarted.state.persistMu.Lock()
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := &phaseWaitObservationContext{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		restarted.runWorkerSummaryLoop(wait)
+	}()
+	defer func() {
+		cancel()
+		restarted.state.persistMu.Unlock()
+		<-done
+	}()
+	select {
+	case <-wait.waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup summary scan did not wait with the Controller context")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown blocked on startup summary scan")
+	}
+	after, err := restarted.state.readWorkerSummary(id)
+	if err != nil || !reflect.DeepEqual(before, after) || len(restarted.state.summaryDirty) != 0 || len(restarted.state.summaryDue) != 0 {
+		t.Fatalf("canceled load changed a summary or queued work: %v", err)
 	}
 }
 
@@ -355,6 +392,66 @@ func TestRecomputedSummaryRetainsParentEventIdentityAcrossWorkerIPC(t *testing.T
 		t.Fatal("reconstructed summary cannot rebase a later metadata-only update")
 	}
 	requireSummaryProjectionUnchanged(t, summary, after)
+}
+
+func TestSummaryRefreshDuringArchiveMove(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		name := "same source"
+		if late {
+			name = "late event"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newControllerWorkerFixture(t)
+			s := f.server
+			id := summaryBoundaryCompleteRun(t, f).ID
+			event := summaryBoundaryEvent(id)
+			appendEvent := func() {
+				t.Helper()
+				if err := s.state.appendEvents(model.EventBatch{AgentID: event.AgentID, Events: []model.TraceEvent{event}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendEvent()
+			// Move the journal after the parent captures its open files and
+			// before the summary worker returns the original file identity.
+			command := s.workerCommand
+			s.workerCommand = func(kind string) *exec.Cmd {
+				archiveTestRun(t, s, id)
+				if late {
+					event.EventID += "-second"
+					appendEvent()
+				}
+				return command(kind)
+			}
+			err := s.computeWorkerSummary(t.Context(), id)
+			if late {
+				if err == nil || !s.state.summaryDirty[id] {
+					t.Fatalf("accepted changed event input: err=%v dirty=%v", err, s.state.summaryDirty[id])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			summary, ok := s.state.workerMetricSummary(id)
+			if !ok || !summary.Retired || !summary.EventsComplete || s.state.summaryDirty[id] {
+				t.Fatalf("archiving an unchanged input scheduled another replay: present=%v retired=%v complete=%v dirty=%v", ok, summary.Retired, summary.EventsComplete, s.state.summaryDirty[id])
+			}
+			if count, err := summaryBoundaryLateCount(s, id); err != nil || count != 1 {
+				t.Fatalf("late event count=%g, err=%v", count, err)
+			}
+			archive := filepath.Join(s.config.DataDir, archivedRunsDirectory)
+			if err := os.Rename(archive, archive+"-offline"); err != nil {
+				t.Fatal(err)
+			}
+			s.updateExperiment(id, func(run *model.Experiment) { run.Name = "metadata change" })
+			after, ok := s.state.workerMetricSummary(id)
+			if !ok || s.state.summaryDirty[id] || after.SourceRevision == summary.SourceRevision {
+				t.Fatal("metadata update could not reuse the archived event binding offline")
+			}
+			requireSummaryProjectionUnchanged(t, summary, after)
+		})
+	}
 }
 
 func TestArchivedCompleteSummaryRetagsWithoutNASReadOrExtraWorkerAfterRestart(t *testing.T) {

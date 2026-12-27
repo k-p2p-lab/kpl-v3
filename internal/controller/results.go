@@ -123,6 +123,7 @@ type resultSnapshot struct {
 	metricsCache       *snapshotMetricsCache
 	files              []resultFile
 	journalNeedsLF     bool
+	journalSource      string
 	journalProgress    func(int64)
 	exportedAt         time.Time
 	active             bool
@@ -814,12 +815,17 @@ func (s *Server) hasPreparedResultArchive(id string) bool {
 }
 
 func (s *Server) readSavedResult(runs *os.Root, id string) (savedResult, error) {
-	return s.readSavedResultContext(context.Background(), runs, id, true)
+	return s.readSavedResultContext(context.Background(), runs, id, savedResultQuery{forList: true})
 }
 
-// Only the Saved results list needs a note preview, storage status and byte
-// count. Batch members also travel to analysis workers and saved artifacts.
-func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id string, forList bool) (savedResult, error) {
+type savedResultQuery struct {
+	forList bool // Include the note preview, storage status and byte count.
+	// Queue admission only needs the requested batch's metadata. Analysis
+	// and saved results still bind each row to its captured source revision.
+	admissionBatch string
+}
+
+func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id string, query savedResultQuery) (savedResult, error) {
 	if err := contextlock.Lock(ctx, &s.state.persistMu); err != nil {
 		return savedResult{}, err
 	}
@@ -839,8 +845,10 @@ func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id s
 	var noteErr error
 	var storage *runArchiveStatus
 	if err == nil {
-		sourceRevision, _ = sourceRevisionAt(root, id)
-		if forList {
+		if query.admissionBatch == "" {
+			sourceRevision, _ = sourceRevisionAt(root, id)
+		}
+		if query.forList {
 			var sizeErr error
 			sourceBytes, sizeErr = resultSourceBytes(root)
 			if sizeErr != nil {
@@ -867,6 +875,9 @@ func (s *Server) readSavedResultContext(ctx context.Context, runs *os.Root, id s
 	}
 	defer file.file.Close()
 	result, err := readResultMetadata(file, id, active)
+	if err == nil && query.admissionBatch != "" && result.BatchID != query.admissionBatch {
+		return savedResult{}, errResultNotFound
+	}
 	if err == nil {
 		err = s.applyBatchExtension(&result)
 	}
@@ -983,6 +994,12 @@ func (s *Server) captureResultFilesWithOptions(ctx context.Context, id string, d
 		}
 		if journalOnly {
 			revision = eventRevisionOf(snapshot.files)
+			// Keep optional local evidence of the logical source in case
+			// archiving changes the journal layout during reconstruction.
+			// Events can arrive before the other Run files exist.
+			if fingerprint, err := sourceFingerprintAt(root, manifest); err == nil {
+				snapshot.journalSource = sourceRevisionFor(fingerprint, manifest)
+			}
 		} else {
 			revision = sourceRevisionFor(sourceRevisionOf(snapshot.files), manifest)
 		}

@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const vm = require("node:vm");
 const images = require("./static/result-images.js");
 const png = "data:image/png;base64,iVBORw0KGgo=";
 function sample(id = "run") {
@@ -91,6 +92,60 @@ test('image fixture checks readiness on its final permitted turn and keeps the t
   let exhausted = 0;
   await assert.rejects(settle(() => false, async () => { exhausted++; }), /image request did not settle/);
   assert.equal(exhausted, 40);
+});
+
+test("completed analysis reads renew the idle timeout on each chunk, independent of the progress display", async () => {
+  let now = 0;
+  const timers = new Set(), progress = [];
+  const context = {
+    AbortController, Date: {now: () => 0}, // hold the progress display at the first update
+    setTimeout(fn, delay) {
+      const timer = {fn, at: now + delay};
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout: timer => timers.delete(timer),
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve("./static/result-images.js"), "utf8"), context);
+  const api = async (path, {signal, onDownloadProgress}) => {
+    for (let chunk = 1; chunk <= 3; chunk++) {
+      now += 20000;
+      for (const timer of timers) if (timer.at <= now) timer.fn();
+      assert.equal(signal.aborted, false);
+      onDownloadProgress(chunk * 1024 * 1024, 3 * 1024 * 1024);
+      assert.equal(timers.size, 1);
+    }
+    return "complete";
+  };
+  const result = await context.KPLResultImages.requestAnalysis(api, "/result",
+    {onTransfer: message => progress.push(message)}, new AbortController().signal);
+  assert.equal(result, "complete");
+  assert.equal(timers.size, 0);
+  assert.equal(progress.length, 2);
+  assert.match(progress.at(-1), /3\.0 \/ 3\.0 MiB/);
+});
+
+test("closing the analysis window during transfer aborts the read and suppresses late progress", async () => {
+  let transfer;
+  const {ui, element} = fixture(async (path, options) => {
+    if (!path.includes("/result?")) {
+      assert.equal(options.onDownloadProgress, undefined);
+      return job("run", "completed");
+    }
+    transfer = options;
+    options.onDownloadProgress(1048576, 0);
+    return new Promise((resolve, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason)));
+  });
+  const work = ui.open("run");
+  await settle(() => transfer);
+  assert.match(element("resultImagesStatus").textContent, /1\.0 MiB/);
+  element("resultImagesDialog").close();
+  await work;
+  assert.equal(transfer.signal.aborted, true);
+  const status = element("resultImagesStatus").textContent;
+  transfer.onDownloadProgress(2097152, 2097152);
+  assert.equal(element("resultImagesStatus").textContent, status);
+  assert.equal(element("downloadResultAnalysis").hidden, true);
 });
 
 test("a queued close from the previous result cannot cancel a newly opened analysis", async () => {

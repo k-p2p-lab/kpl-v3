@@ -847,6 +847,40 @@
     return [...groups.values()];
   }
 
+  // Job requests have a fixed deadline. Only completed artifacts can extend it
+  // as bytes arrive, both in the analysis window and in selection exports.
+  async function requestAnalysis(api, path, {onTransfer, ...options}, signal, timeout = 30000) {
+    const bounded = new AbortController();
+    const abort = () => bounded.abort();
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    let timer = setTimeout(abort, timeout);
+    if (onTransfer) {
+      let nextUpdate = 0;
+      options.onDownloadProgress = (received, total) => {
+        if (bounded.signal.aborted) return;
+        clearTimeout(timer);
+        timer = setTimeout(abort, timeout);
+        const now = Date.now();
+        if (now < nextUpdate && received !== total) return;
+        nextUpdate = now + 500;
+        const mib = bytes => bytes < 0.05 * 1024 * 1024 ? "<0.1" : (bytes / (1024 * 1024)).toFixed(1);
+        const size = total >= received ? ` / ${mib(total)}` : "";
+        onTransfer(`Loading completed analysis · ${mib(received)}${size} MiB`);
+      };
+    }
+    try {
+      return await api(path, { ...options, signal: bounded.signal });
+    } catch (error) {
+      if (onTransfer && bounded.signal.aborted && !signal.aborted)
+        throw new Error("Analysis download timed out waiting for data. Retry to load the saved analysis.");
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
   function createUI({
     api,
     document: doc = root.document,
@@ -1160,22 +1194,8 @@
         else signal.addEventListener("abort", abort, { once: true });
       });
     }
-    async function request(path, options, signal) {
-      const bounded = new AbortController();
-      const abort = () => bounded.abort();
-      signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) bounded.abort();
-      const timer = setTimeout(abort, 30000);
-      try {
-        return await api(path, {
-          ...options,
-          cache: "no-store",
-          signal: bounded.signal,
-        });
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", abort);
-      }
+    function request(path, options, signal) {
+      return requestAnalysis(api, path, { ...options, cache: "no-store" }, signal);
     }
     async function open(id, { refresh = false, retry = false, isBatch = false, savedOnly = false } = {}) {
       if (!id || (currentID === id && currentBatch === isBatch && controller)) return;
@@ -1230,7 +1250,8 @@
         let data = displayedAnalysis;
         if (data?.analysisId !== analysisID) {
           // Construct the same-origin URL locally, including for saved previews.
-          data = await request(`${path}/result?jobId=${encodeURIComponent(analysisID)}${saved ? "&saved=1" : ""}`, {}, view.signal);
+          data = await request(`${path}/result?jobId=${encodeURIComponent(analysisID)}${saved ? "&saved=1" : ""}`,
+            {onTransfer: status}, view.signal);
           if (isBatch) data = batch.validate(data, id); else validateResponse(data, id);
           if (data.analysisId !== analysisID)
             throw new Error("The saved analysis changed. Reopen this result.");
@@ -1376,6 +1397,7 @@
     bandwidthPoints,
     observationPoints,
     validateResponse,
+    requestAnalysis,
     createUI,
     jobDescription,
     pendingJob,

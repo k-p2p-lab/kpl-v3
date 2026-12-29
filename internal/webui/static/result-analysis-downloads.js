@@ -44,20 +44,18 @@
     const label = format === "json" ? "JSON" : "CSV";
     async function request(path, options, signal) {
       checkAbort(signal);
-      const controller = new AbortController();
-      const abort = () => controller.abort();
-      signal?.addEventListener("abort", abort, {once:true});
-      const timer = setTimeout(abort, requestTimeout);
       try {
-        const value = await api(path, {...options, signal:controller.signal});
+        const value = await images.requestAnalysis(api, path, options, signal, requestTimeout);
         checkAbort(signal);
         return value;
       } catch (error) {
         checkAbort(signal);
-        if (error.name === "AbortError" && !signal?.aborted)
-          throw new Error(`Loading analysis timed out. Choose Download → ${format === "json" ? "Analysis JSON ZIP" : "CSV ZIP"} again to reconnect; accepted analysis continues on the server.`);
+        if (error.name === "AbortError") {
+          const step = options.method === "POST" ? "Analysis submission" : "Analysis status request";
+          throw new Error(`${step} timed out. Choose Actions → ${format === "json" ? "Analysis JSON ZIP" : "CSV ZIP"} again to reconnect. Any accepted analysis continues on the server.`);
+        }
         throw error;
-      } finally { clearTimeout(timer); signal?.removeEventListener("abort", abort); }
+      }
     }
 
     function selectedAnalyses(keys, results) {
@@ -126,7 +124,8 @@
       }
       if (typeof analysisID !== "string" || !analysisID) throw new Error("Analysis snapshot identity is missing.");
       progress("Loading completed analysis");
-      const source = await request(`${path}/result?jobId=${encodeURIComponent(analysisID)}${savedID ? "&saved=1" : ""}`, format === "json" ? {responseType:"text"} : {}, signal);
+      const source = await request(`${path}/result?jobId=${encodeURIComponent(analysisID)}${savedID ? "&saved=1" : ""}`,
+        {onTransfer:progress, responseType:format === "json" ? "text" : "json"}, signal);
       let data = format === "json" ? JSON.parse(source) : source;
       if (isBatch) data = batch.validate(data, id); else images.validateResponse(data, id);
       if (data.analysisId !== analysisID) throw new Error("The saved analysis changed. Download again to capture the current snapshot.");

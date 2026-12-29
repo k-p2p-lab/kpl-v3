@@ -361,7 +361,7 @@ async function logout() {
 }
 
 async function api(path, options = {}) {
-  const {responseType, ...fetchOptions} = options;
+  const {responseType, onDownloadProgress, ...fetchOptions} = options;
   const headers = new Headers(fetchOptions.headers || {});
   if (!["GET", "HEAD"].includes((options.method || "GET").toUpperCase())) headers.set("X-KPL-Request", "dashboard");
   const response = await fetch(path, { ...fetchOptions, headers, credentials: "same-origin" });
@@ -376,7 +376,22 @@ async function api(path, options = {}) {
     throw failure;
   }
   if (response.status === 204) return null;
-  return responseType === "text" ? response.text() : response.json();
+  let body = response;
+  if (onDownloadProgress && response.body) {
+    // Fetch decodes compressed responses, so their wire length isn't a byte total here.
+    const total = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
+    let received = 0;
+    body = new Response(response.body.pipeThrough(new TransformStream({
+      transform(chunk, stream) {
+        if (chunk.byteLength) {
+          received += chunk.byteLength;
+          onDownloadProgress(received, total);
+        }
+        stream.enqueue(chunk);
+      }
+    })));
+  }
+  return responseType === "text" ? body.text() : body.json();
 }
 
 const scenarioRequestTimeoutMs = 30000;

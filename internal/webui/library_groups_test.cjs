@@ -719,12 +719,22 @@ test('JSON menu export supports progress and cancel, blocks all other formats an
 
 test('JSON failure keeps selection retryable and leaves the existing download formats available',async()=>{
   let failures=0,csv=0,raw=0;
-  const h=harness(async()=>initial(),{download:async()=>raw++,downloadCSV:async()=>csv++,downloadJSON:async()=>{failures++;throw new Error('analysis unavailable')}});
+  const bar={innerHTML:'',contains:()=>false,querySelector:()=>null};
+  const h=harness(async()=>initial(),{bars:{'#resultGroupTools':bar},download:async()=>raw++,downloadCSV:async()=>csv++,downloadJSON:async()=>{failures++;throw new Error('analysis unavailable')}});
   await h.initialized;h.check('run:single',true);
   await h.action('download-json','results');await h.action('download-json','results');
+  assert.match(bar.innerHTML,/role="alert">analysis unavailable/);
+  assert.doesNotMatch(bar.innerHTML,/Refresh groups/);
   await h.action('download-csv','results');await h.action('download','results');
   assert.equal(failures,2);assert.equal(csv,1);assert.equal(raw,1);
   assert.match(h.groups.selectionMarkup('run:single','Single'),/ checked/);
+});
+
+test('the refresh action remains available when groups could not be loaded',async()=>{
+  const bar={innerHTML:'',contains:()=>false,querySelector:()=>null};
+  const h=harness(async()=>{throw Error('group request failed')},{bars:{'#resultGroupTools':bar}});
+  await h.initialized;
+  assert.match(bar.innerHTML,/group request failed.*>Refresh groups<\/button>/);
 });
 
 test('selected result actions share the dropdown while scenario controls remain unchanged',async()=>{

@@ -42,6 +42,31 @@ test('raw analysis JSON keeps numeric text while using the same authentication a
   await assert.rejects(context.api('/api/v1/analysis-jobs/run/result',{responseType:'text'}),error=>error.status===403&&error.message==='forbidden');
 });
 
+test('download progress counts only body bytes and preserves split UTF-8 and exact JSON text', async () => {
+  const text = '{"label":"실험","n":18446744073709551615}\n';
+  const bytes = new TextEncoder().encode(text);
+  const split = bytes.indexOf(0xec) + 1;
+  const headers = new Headers({'Content-Length':String(bytes.length)});
+  const context = {Headers, Response, TransformStream, fetch: async (url, options) => {
+    assert.equal('onDownloadProgress' in options, false);
+    return new Response(new ReadableStream({start(controller) {
+      controller.enqueue(bytes.slice(0, split));
+      controller.enqueue(new Uint8Array());
+      controller.enqueue(bytes.slice(split));
+      controller.close();
+    }}), {headers});
+  }};
+  vm.createContext(context);
+  vm.runInContext(functions, context);
+  const progress = [], onDownloadProgress = (...args) => progress.push(args);
+  assert.equal(await context.api('/result', {responseType:'text', onDownloadProgress}), text);
+  assert.deepEqual(progress, [[split,bytes.length], [bytes.length,bytes.length]]);
+  headers.set('Content-Encoding','gzip');
+  progress.length = 0;
+  assert.equal((await context.api('/result', {onDownloadProgress})).label, '실험');
+  assert.deepEqual(progress, [[split,0], [bytes.length,0]]);
+});
+
 test('an expired session redirects once and stops stream reconnection without asking for tokens', async () => {
   let redirects=0, closed=0, cleared=0;
   const context = {

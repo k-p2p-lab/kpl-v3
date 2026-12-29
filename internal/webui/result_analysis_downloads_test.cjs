@@ -311,8 +311,41 @@ test('JSON preparation and request cancellation never start a download and timeo
     assert.equal(f.revoked.length,f.downloads.length);
   }
   const timed=fixture((path,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new DOMException('timeout','AbortError')))),undefined,{requestTimeout:1});
-  await assert.rejects(timed.download('results',['run:one']),/Download → Analysis JSON ZIP again.*continues on the server/);
+  await assert.rejects(timed.download('results',['run:one']),/status request timed out.*Actions → Analysis JSON ZIP again.*continues on the server/);
   assert.equal(timed.links.length,0);
+});
+
+test('a stalled artifact fails both exports without resubmitting, saving a partial file or confusing it with a job timeout', async () => {
+  for (const format of ['csv','json']) {
+    const calls = [];
+    const f = fixture(async (path, options) => {
+      calls.push(path);
+      assert.equal(options.method, undefined);
+      if (!path.includes('/result?')) {
+        assert.equal(options.onDownloadProgress, undefined);
+        return completed(path, options);
+      }
+      options.onDownloadProgress(1024, 2048);
+      return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+    }, undefined, {format, requestTimeout:1});
+    await assert.rejects(f.download('results',['run:one']), /download timed out waiting for data.*saved analysis/);
+    assert.equal(calls.length,2);
+    assert.equal(f.links.length,0);
+  }
+});
+
+test('an analysis submission keeps a fixed timeout and is never retried automatically', async () => {
+  let posts = 0;
+  const f = fixture(async (path, options) => {
+    assert.equal(options.onDownloadProgress, undefined);
+    if (!options.method) return {runId:'one', state:'idle'};
+    assert.equal(options.method, 'POST');
+    posts++;
+    return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+  }, undefined, {requestTimeout:1});
+  await assert.rejects(f.download('results',['run:one']), /submission timed out/);
+  assert.equal(posts,1);
+  assert.equal(f.links.length,0);
 });
 
 test('JSON ZIP counts UTF-8 and ZIP overhead and rejects stale selection before any request',async()=>{

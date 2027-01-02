@@ -1,4 +1,4 @@
-# Scenario schema v4. See https://k-p2p-lab.github.io/kpl-hub/worker_attacks.html
+# Scenario schema v4. See https://k-p2p-lab.github.io/docs/worker_attacks.html
 version: 4
 name: Cold boot
 seed: 42

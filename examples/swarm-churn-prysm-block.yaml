@@ -8,7 +8,7 @@ jobShutdownTimeout: 3m
 # At the configured mean of one join per second per cohort, the three cohorts
 # average about 600 live workers in steady state (mean lifetime 200s).
 # Provision capacity for that scale or increase the shared join interval below.
-# Guide: https://k-p2p-lab.github.io/kpl-hub/prysm_scoring_example.html (Korean: https://k-p2p-lab.github.io/kpl-hub/prysm_scoring_example_ko.html).
+# Guide: https://k-p2p-lab.github.io/docs/prysm_scoring_example.html (Korean: https://k-p2p-lab.github.io/docs/prysm_scoring_example_ko.html).
 # Scoring: Prysm v7.1.8, mainnet slot=12s, epoch=32 slots.
 # Source: https://github.com/OffchainLabs/prysm/blob/51b5a75ebbadf05af22bd2601b5baf7a9e99b66d/beacon-chain/p2p/gossip_scoring_params.go
 # KPL envelope traffic uses these scores; it is not Ethereum SSZ block traffic.

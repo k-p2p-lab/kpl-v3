@@ -3,7 +3,7 @@ name: protocol-options
 seed: 20260907
 
 # Omitted score.enabled is disabled. Only this worker profile opts into scoring.
-# See https://k-p2p-lab.github.io/kpl-hub/protocol_options.html for every field and built-in callback policy.
+# See https://k-p2p-lab.github.io/docs/protocol_options.html for every field and built-in callback policy.
 profiles:
   tuned:
     type: full

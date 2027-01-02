@@ -4,10 +4,10 @@
 
 A P2P research testbed that runs libp2p Kademlia and PubSub experiments in isolated Peer containers across Linux Docker Swarm hosts.
 
-**[Documentation](https://github.com/k-p2p-lab/kpl-v3/wiki/Home)** · [Getting started](https://github.com/k-p2p-lab/kpl-v3/wiki/getting_started) · [Architecture](https://github.com/k-p2p-lab/kpl-v3/wiki/architecture)
+**[Documentation](https://k-p2p-lab.github.io/kpl-hub/)** · [Getting started](https://k-p2p-lab.github.io/kpl-hub/getting_started.html) · [Architecture](https://k-p2p-lab.github.io/kpl-hub/architecture.html)
 
-This repository contains the implementation and runnable examples. Project, research, deployment, and development documentation is maintained in the wiki.
+This repository contains the implementation and runnable examples. K-P2PLab Hub hosts the project, research, deployment, and development documentation.
 
-[Examples](examples) · [Swarm operations](https://github.com/k-p2p-lab/kpl-v3/wiki/swarm_deployment)
+[Examples](examples) · [Swarm operations](https://k-p2p-lab.github.io/kpl-hub/swarm_deployment.html)
 
-Run `make` to build the single `bin/kpl` executable from `cmd/kpl-master`. Use `bin/kpl help`, `bin/kpl dev check` and `bin/kpl swarm --help` for development and operations. Commands are grouped under `dev`, `config`, `image`, `swarm`, `scenario` and `run`; `bin/kpl config version` reports the CLI build and configured image. Deploy/restart pulls the latest configured tag, or pins an existing image with `--image REPOSITORY@sha256:DIGEST`; use `bin/kpl image publish` separately to publish local source. The same executable runs Controller, Agent and Peer container roles through `bin/kpl run ROLE`. See [development and installation](https://github.com/k-p2p-lab/kpl-v3/wiki/development) and [Swarm deployment](https://github.com/k-p2p-lab/kpl-v3/wiki/swarm_deployment).
+Run `make` to build the single `bin/kpl` executable from `cmd/kpl-master`. Use `bin/kpl help`, `bin/kpl dev check` and `bin/kpl swarm --help` for development and operations. Commands are grouped under `dev`, `config`, `image`, `swarm`, `scenario` and `run`; `bin/kpl config version` reports the CLI build and configured image. Deploy/restart pulls the latest configured tag, or pins an existing image with `--image REPOSITORY@sha256:DIGEST`; use `bin/kpl image publish` separately to publish local source. The same executable runs Controller, Agent and Peer container roles through `bin/kpl run ROLE`. See [development and installation](https://k-p2p-lab.github.io/kpl-hub/development.html) and [Swarm deployment](https://k-p2p-lab.github.io/kpl-hub/swarm_deployment.html).

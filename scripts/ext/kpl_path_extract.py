@@ -47,10 +47,11 @@ NS_PER_MS = 1_000_000
 TIMESTAMP_RE = re.compile(
     r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$"
 )
+# The 2026-11-16 review used public master and the v3 wiki. Documentation links now point to the Hub.
 SOURCES = [
-    "https://github.com/k-p2p-lab/kpl-v3/wiki/experiment_metrics",
-    "https://github.com/k-p2p-lab/kpl-v3/wiki/results",
-    "https://github.com/k-p2p-lab/kpl-v3/wiki/api#detailed-peer-logs",
+    "https://k-p2p-lab.github.io/kpl-hub/experiment_metrics.html",
+    "https://k-p2p-lab.github.io/kpl-hub/results.html",
+    "https://k-p2p-lab.github.io/kpl-hub/api.html#detailed-peer-logs",
     "https://github.com/k-p2p-lab/kpl-v3/blob/master/internal/model/model.go",
     "https://github.com/k-p2p-lab/kpl-v3/blob/master/internal/peer/publish.go",
     "https://github.com/k-p2p-lab/kpl-v3/blob/master/internal/peer/telemetry.go",

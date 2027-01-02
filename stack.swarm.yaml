@@ -1,6 +1,6 @@
 version: "3.8"
 
-# Deploy with bin/kpl swarm deploy. See https://github.com/k-p2p-lab/kpl-v3/wiki/swarm_deployment.
+# Deploy with bin/kpl swarm deploy. See https://k-p2p-lab.github.io/kpl-hub/swarm_deployment.html.
 # bin/kpl swarm deploy resolves a configured tag to one digest for this deployment.
 services:
   controller:
